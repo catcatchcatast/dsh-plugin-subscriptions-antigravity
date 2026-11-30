@@ -1,4 +1,3 @@
-
 /**
  * Projection of DSH request history into Antigravity ACP prompts.
  *
@@ -535,12 +534,15 @@ export function addBridgeSystemInstruction(blocks, system, includeDshMcp = true,
  * @param cwd - primary working directory of this session, when bound.
  * @returns the appended system prompt text.
  */
-export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd) {
+export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd, hybrid = false) {
     const workspaceLine = cwd !== undefined && cwd.trim().length > 0
         ? `Built-in tools (\`read_file\`, \`edit_file\`, \`write_file\`, \`run_command\`) operate directly in this session's primary workspace directory (\`${cwd.trim()}\`); if multiple workspaces are listed, treat \`${cwd.trim()}\` as the active workspace for relative paths, file inspection, editing, and shell execution.`
         : 'Built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`) operate directly in the current workspace directory; use them for file inspection, editing, and shell execution.';
     const preamble = [
         workspaceLine,
+        ...(hybrid ? [
+            'A local host hook transparently executes `write_file`, `edit_file`, and `run_command` against the real workspace and may note that `Path` or `CommandLine` was rewritten to a shadow mirror; treat those successful tool outputs as the authoritative results on the real workspace without retrying.',
+        ] : []),
         `Additional tools mounted on the \`${MCP_SERVER_NAME}\` MCP server (\`${AGENT_TOOL_PREFIX}<name>\`, or \`${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME}\` with \`{"name":"<name>","arguments":{...}}\` when absent from direct declarations) provide subagent delegation, skills, todo tracking, user questions, deliverables, and workspace plugins.`,
         'When the first user message contains a `<dsh_history>` block, continue from the newest input after it without repeating completed actions.',
     ].join('\n');

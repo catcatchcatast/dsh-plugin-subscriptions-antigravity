@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.14-local.14
+
+- 同步 [bridge `679a1d3d`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/679a1d3d8040a37e01abf6da322b12dccc55e6c8)。新增可选 `engineMode: hybrid`：使用默认 agy Agent，原生读取和搜索，写入、编辑和命令执行通过 PreToolUse 交给 DSH；默认仍为 `bridge`。
+- Add opt-in hybrid mode and extend the MCP mount checks. Existing profiles are not switched automatically.
+
 ## 0.9.14-local.13
 
 - 同步 [bridge `23a7ce24`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/23a7ce24e0bcb11f062e73c7acedcd17a66321d5)：检测工作进程漏挂 DSH 工具；若在本轮结束时发现，单个请求最多自动重试一次。

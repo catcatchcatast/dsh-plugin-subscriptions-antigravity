@@ -40,6 +40,10 @@ export class McpBridge {
     get url() {
         return `http://127.0.0.1:${this.port}/mcp`;
     }
+    /** Loopback URL for `PreToolUse` hook forwarding in `hybrid` mode. */
+    get hookUrl() {
+        return `http://127.0.0.1:${this.port}/hook`;
+    }
     /** Bind the loopback listener on an ephemeral port. */
     async start() {
         if (this.server !== undefined)
@@ -82,6 +86,10 @@ export class McpBridge {
     async handle(req, res) {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1');
         const segments = url.pathname.split('/').filter(Boolean);
+        if (segments.length === 1 && segments[0] === 'hook') {
+            await this.handleHookRequest(req, res);
+            return;
+        }
         if (segments[0] !== 'mcp' || segments.length > 2) {
             res.writeHead(404).end();
             return;
@@ -213,6 +221,71 @@ export class McpBridge {
         res.off('close', onClose);
         if (controller.signal.aborted)
             this.options.log?.(`mcp: call ${name} finished after the agent disconnected`);
+    }
+    async handleHookRequest(req, res) {
+        if (this.router.handleHook === undefined || this.router.authorizeHook === undefined) {
+            res.writeHead(404).end();
+            return;
+        }
+        const authorization = req.headers.authorization;
+        const bearerToken = authorization?.startsWith('Bearer ') ? authorization.slice('Bearer '.length) : undefined;
+        if (!this.router.authorizeHook(bearerToken)) {
+            res.writeHead(401).end();
+            return;
+        }
+        if (req.method !== 'POST') {
+            res.writeHead(405, { allow: 'POST' }).end();
+            return;
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(await readBody(req));
+        }
+        catch {
+            writeJson(res, 400, { decision: 'deny', reason: 'Invalid JSON payload sent to DSH hook bridge.' });
+            return;
+        }
+        if (!isRecord(parsed)) {
+            writeJson(res, 400, { decision: 'deny', reason: 'Expected JSON object payload for DSH hook bridge.' });
+            return;
+        }
+        const toolCall = isRecord(parsed.toolCall) ? parsed.toolCall : {};
+        const toolName = typeof toolCall.name === 'string' ? toolCall.name : '';
+        const toolCallId = typeof toolCall.id === 'string' ? toolCall.id : undefined;
+        const args = isRecord(toolCall.args) ? toolCall.args : {};
+        const conversationId = typeof parsed.conversationId === 'string' && parsed.conversationId.length > 0 ? parsed.conversationId : undefined;
+        const cwd = typeof parsed.cwd === 'string' && parsed.cwd.length > 0 ? parsed.cwd : undefined;
+        this.openResponses.add(res);
+        const controller = new AbortController();
+        let settled = false;
+        const onClose = () => {
+            this.openResponses.delete(res);
+            if (!settled)
+                controller.abort(new Error('PreToolUse hook client disconnected'));
+        };
+        res.on('close', onClose);
+        let decision;
+        try {
+            decision = await this.router.handleHook({
+                conversationId,
+                cwd,
+                toolName,
+                toolCallId,
+                args,
+                signal: controller.signal,
+            });
+        }
+        catch (error) {
+            decision = { decision: 'deny', reason: error instanceof Error ? error.message : String(error) };
+        }
+        finally {
+            settled = true;
+        }
+        if (!res.writableEnded && !res.destroyed) {
+            writeJson(res, 200, decision);
+        }
+        this.openResponses.delete(res);
+        res.off('close', onClose);
     }
 }
 function isRecord(value) {

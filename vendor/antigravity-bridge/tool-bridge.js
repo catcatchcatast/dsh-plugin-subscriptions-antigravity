@@ -13,6 +13,7 @@
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isNativeFamily } from "./config.js";
 import { AWAIT_TOOL_NAME, CALL_TOOL_NAME } from "./conversation.js";
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME } from "./history.js";
 import { digest } from "./util.js";
@@ -475,7 +476,7 @@ export function answerPermission(state, request, port) {
     const reported = state.reportedToolCalls.get(toolCallId);
     const claimed = extractMcpIdentity(request.toolCall);
     const engineMode = state.engineMode ?? 'bridge';
-    if (engineMode === 'native') {
+    if (isNativeFamily(engineMode)) {
         const isProbe = reported === undefined
             && claimed.serverName === undefined
             && claimed.toolName === undefined

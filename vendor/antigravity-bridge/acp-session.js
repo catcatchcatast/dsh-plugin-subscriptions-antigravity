@@ -12,6 +12,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { LlmError } from '@deepseek-ai/dsh-llm';
+import { isNativeFamily } from "./config.js";
 import { MCP_SERVER_NAME, nativeBridgeSystemPrompt } from "./history.js";
 import { labeled } from "./labels.js";
 import { recordReportedToolCall } from "./tool-bridge.js";
@@ -141,9 +142,8 @@ export function mountBridge(conv, port) {
         onPermission: request => port.permission(request),
     };
     const mode = port.engineMode ?? conv.engineMode ?? 'bridge';
-
-    const systemAppend = mode === 'native'
-        ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd)
+    const systemAppend = isNativeFamily(mode)
+        ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd, mode === 'hybrid')
         : '';
     const antigravity = mode === 'bridge'
         ? { enabledTools: [], ...(mcpServers.some(server => server.name === MCP_SERVER_NAME) ? { eagerMcpServers: [MCP_SERVER_NAME] } : {}) }

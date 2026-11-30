@@ -1,5 +1,3 @@
-
-
 /**
  * Plugin configuration. Fields marked volatile are live settings: the Web
  * settings surface edits them through the profile patch and the next request
@@ -23,13 +21,24 @@ export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 export const DEGRADE_ACTIONS = ['observe', 'truncation', 'legacy'];
 /**
  * How the plugin runs the Antigravity ACP agent:
- * - `bridge`: launch `agy acp --agent dsh-bridge`, disabling built-in tools and
- *   identity so DSH owns the system prompt and every tool call.
- * - `native`: launch `agy acp` with its native identity and built-in workspace
- *   tools (`read_file`, `edit_file`, `write_file`, `run_command`, etc.) in the
+ * - `bridge`: launch `agy acp --agent dsh-bridge-scoped`, disabling built-in
+ *   tools so DSH owns the system prompt and every tool call. Note: `agy 1.5.17+`
+ *   tags custom-agent trajectories with `request_type: "custom_agent"`, which
+ *   upstream bills at a higher quota multiplier than the default agent.
+ * - `native`: launch `agy acp` without `--agent` (default agent, standard
+ *   `request_type: "agent"` quota rate) using its built-in workspace tools
+ *   (`read_file`, `edit_file`, `write_file`, `run_command`, etc.) in the
  *   session working directory, exposing non-overlapping DSH tools on MCP.
+ * - `hybrid`: launch `agy acp` without `--agent` (standard 1x rate, single tool
+ *   schema set); read-only and search tools run natively in `agy`, while write,
+ *   edit, and command-execution tools are transparently intercepted by a
+ *   `PreToolUse` hook, executed by DSH, and replayed via mirrored shadow paths.
  */
-export const ENGINE_MODES = ['bridge', 'native'];
+export const ENGINE_MODES = ['bridge', 'native', 'hybrid'];
+/** True for modes that run `agy acp` on the default agent without `--agent`. */
+export function isNativeFamily(mode) {
+    return mode === 'native' || mode === 'hybrid';
+}
 function maybeVolatile(schema) {
     const candidate = schema;
     return typeof candidate.volatile === 'function' ? candidate.volatile() : schema;

@@ -11,14 +11,16 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { LlmError, ProviderRequestId } from '@deepseek-ai/dsh-llm';
 import { AcpProcess } from "./acp-process.js";
 import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, isOwnMessage, MAIN_PURPOSE, mountBridge, pendingInput, permissionState, planPrompt, } from "./acp-session.js";
 import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, pluginHome, proxyUrlFromEnv, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from "./accounts.js";
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./catalog.js";
-import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS } from "./config.js";
+import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS, isNativeFamily } from "./config.js";
+import { bridgeResultText, buildHookOverwriteDecision, cleanupHybridHooks, cleanupSessionShadow, HYBRID_SHADOW_DIR, needsPriorObservationError, prepareHybridHooks, snapshotPreEditFile, translateHookCall, } from "./hook-bridge.js";
 import { AcpTurn, idleError, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBridgeToolsMissingFailure, isReanswerFailure, pumpStep, relayNotice, reportsUpstream429, upstreamRequestId } from "./conversation.js";
 import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE_TEXT_BYTES, bridgeSystemIdentity, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, splitReplay, renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, } from "./history.js";
 import { labeled } from "./labels.js";
@@ -93,6 +95,8 @@ export class AntigravityRuntime {
     sweeper;
     lastTurn;
     overrides = {};
+    /** Per-runtime bearer secret authenticating `POST /hook` calls in `hybrid` mode. */
+    hookToken = randomBytes(24).toString('hex');
     disposed = false;
     /** @param host - host services. */
     constructor(host) {
@@ -114,6 +118,8 @@ export class AntigravityRuntime {
             listTools: tenantKey => this.listTools(tenantKey),
             callTool: request => this.callTool(request),
             authorize: (tenantKey, bearerToken) => this.authorizeTenant(tenantKey, bearerToken),
+            authorizeHook: bearerToken => this.authorizeHook(bearerToken),
+            handleHook: request => this.handleHook(request),
         }, { keepAliveMs: host.config.keepAliveMs, log: message => host.log.info(message) });
         this.quota = new QuotaReader(() => resolveAgyBinary(this.host.config.command), host.runCommand, host.config.quotaTtlMs);
         this.sweeper = setInterval(() => this.sweep(), 60_000);
@@ -751,7 +757,7 @@ export class AntigravityRuntime {
         if (slot.engineMode !== undefined && slot.engineMode !== activeMode) {
             this.stopSlotProcess(slot, 'Antigravity engine mode changed; restarting ACP front.');
         }
-        else if (activeMode === 'native'
+        else if (isNativeFamily(activeMode)
             && preferredCwd !== undefined
             && slot.process?.alive === true
             && slot.frontCwd !== undefined
@@ -816,6 +822,9 @@ export class AntigravityRuntime {
             clearInterval(this.sweeper);
         for (const conv of this.conversations.values()) {
             this.currentToolMessages.delete(conv);
+            const slot = conv.accountId !== undefined ? this.slots.get(conv.accountId) : undefined;
+            if (slot !== undefined)
+                cleanupSessionShadow(join(slot.layout.geminiDir, HYBRID_SHADOW_DIR), conv.tag);
             if (conv.turn === undefined)
                 this.persistConversation(conv);
             else
@@ -1039,7 +1048,7 @@ export class AntigravityRuntime {
         let preparedMessages;
         let nativeReq;
         let preferredNativeCwd;
-        if (desiredMode === 'native') {
+        if (isNativeFamily(desiredMode)) {
             nativeReq = prepareNativeRequest(options);
             systemText = nativeReq.rulesText;
             preparedMessages = nativeReq.messages;
@@ -1050,7 +1059,7 @@ export class AntigravityRuntime {
             systemText = split.system;
             preparedMessages = split.messages;
         }
-        const preCheckCwd = desiredMode === 'native'
+        const preCheckCwd = isNativeFamily(desiredMode)
             ? (preferredNativeCwd ?? canonicalizeExistingDir(slot.layout.workspace) ?? slot.layout.workspace)
             : slot.layout.workspace;
         if (conv.sessionId !== undefined
@@ -1059,11 +1068,11 @@ export class AntigravityRuntime {
             this.dropTurn(conv, 'Session engine mode or working directory changed; rebuilding ACP session.');
             await this.resetSession(conv);
         }
-        const proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined);
+        const proc = await this.ensureSlotReady(slot, isNativeFamily(desiredMode) ? preferredNativeCwd : undefined);
         const engineMode = slot.engineMode ?? desiredMode;
         if (engineMode !== desiredMode) {
             // Mode flipped while ensureSlotReady awaited; align prepared request to the running slot.
-            if (engineMode === 'native') {
+            if (isNativeFamily(engineMode)) {
                 nativeReq = prepareNativeRequest(options);
                 systemText = nativeReq.rulesText;
                 preparedMessages = nativeReq.messages;
@@ -1076,17 +1085,20 @@ export class AntigravityRuntime {
                 preparedMessages = split.messages;
             }
         }
-        const effectiveCwd = engineMode === 'native'
+        const effectiveCwd = isNativeFamily(engineMode)
             ? (preferredNativeCwd ?? canonicalizeExistingDir(slot.layout.workspace) ?? slot.layout.workspace)
             : slot.layout.workspace;
         this.currentToolMessages.set(conv, preparedMessages);
         const systemIdentity = engineMode === 'bridge' ? bridgeSystemIdentity(systemText) : systemText;
-        const sandboxMode = engineMode === 'native'
+        const sandboxMode = isNativeFamily(engineMode)
             ? (nativeReq?.sessionContext.sandboxMode ?? 'workspace-write')
             : undefined;
-        const writableRoots = engineMode === 'native'
+        const baseWritableRoots = isNativeFamily(engineMode)
             ? buildWritableRoots(effectiveCwd, nativeReq?.sessionContext ?? {})
             : [];
+        const writableRoots = engineMode === 'hybrid'
+            ? [...baseWritableRoots, join(slot.layout.geminiDir, HYBRID_SHADOW_DIR)]
+            : baseWritableRoots;
         if (conv.sessionId !== undefined
             && ((conv.engineMode !== undefined && conv.engineMode !== engineMode)
                 || (conv.sessionCwd !== undefined && conv.sessionCwd !== effectiveCwd))) {
@@ -1095,9 +1107,13 @@ export class AntigravityRuntime {
         }
         const filteredTools = filterToolsForEngineMode(options.tools, engineMode);
         const activeSchemas = resolveActiveToolSchemas(filteredTools, preparedMessages);
+        const allHookSchemas = engineMode === 'hybrid'
+            ? resolveActiveToolSchemas(options.tools, preparedMessages)
+            : [];
         const tools = toBridgeTools(activeSchemas, engineMode);
         conv.toolNames = new Set(tools.map(t => t.name));
         conv.activeToolSchemas = new Map(activeSchemas.map(schema => [schema.name, schema]));
+        conv.hookDshSchemas = new Map(allHookSchemas.map(schema => [schema.name, schema]));
         conv.sandboxMode = sandboxMode;
         conv.writableRoots = writableRoots;
         const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? this.defaultEffort());
@@ -1142,6 +1158,7 @@ export class AntigravityRuntime {
         if (plan.rebuild)
             await this.resetSession(conv);
         conv.activeToolSchemas = new Map(activeSchemas.map(schema => [schema.name, schema]));
+        conv.hookDshSchemas = new Map(allHookSchemas.map(schema => [schema.name, schema]));
         conv.sandboxMode = sandboxMode;
         conv.writableRoots = writableRoots;
         const freshSession = conv.sessionId === undefined;
@@ -1154,7 +1171,7 @@ export class AntigravityRuntime {
         if ((freshSession || resumedFromDisk) && switched && settleMs > 0) {
             await new Promise(resolve => setTimeout(resolve, settleMs));
         }
-        const replayBudget = engineMode === 'native' ? (slot.preflight?.unlock.status === 'unlocked' ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES) : undefined;
+        const replayBudget = isNativeFamily(engineMode) ? (slot.preflight?.unlock.status === 'unlocked' ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES) : undefined;
         let blocks;
         if (plan.rebuild) {
             blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget);
@@ -1169,7 +1186,7 @@ export class AntigravityRuntime {
             blocks = addBridgeSystemInstruction(blocks, systemText, conv.tenantKey !== undefined, plan.rebuild && plan.history.length > 0);
         }
         const nextKnownIds = messageIds(preparedMessages);
-        const nextTurn = new AcpTurn(this.nextTurnTag(preparedMessages), engineMode === 'native');
+        const nextTurn = new AcpTurn(this.nextTurnTag(preparedMessages), isNativeFamily(engineMode));
         // 绑定本次会话供超时诊断使用。CHG-20261126-204000-agy-idle-cause-92b178e0
         if (conv.sessionId)
             nextTurn.idleRecovery.dbPath = sessionDbPath(slot.layout.geminiDir, conv.sessionId);
@@ -1241,11 +1258,11 @@ export class AntigravityRuntime {
             conv.systemHash = digest(systemIdentity);
             // Tag the replayed system text so the fresh session's first 2048-token block hashes
             // differently upstream: the fallback pool's prefix cache no longer matches this request.
-            const reanswerSystem = engineMode === 'native' ? `[reanswer:${conv.tag}:${state.granted}]\n\n${system}` : system;
+            const reanswerSystem = isNativeFamily(engineMode) ? `[reanswer:${conv.tag}:${state.granted}]\n\n${system}` : system;
             await this.openSession(conv, slot, engineMode, effectiveCwd, reanswerSystem, activeSchemas, tools, proc);
             await this.select(conv, proc, options.model, effort);
             if (plan !== undefined) {
-                const replayBudget = engineMode === 'native' ? (slot.preflight?.unlock.status === 'unlocked' ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES) : undefined;
+                const replayBudget = isNativeFamily(engineMode) ? (slot.preflight?.unlock.status === 'unlocked' ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES) : undefined;
                 blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget);
                 if (engineMode === 'bridge')
                     blocks = addBridgeSystemInstruction(blocks, reanswerSystem, conv.tenantKey !== undefined, plan.history.length > 0);
@@ -1266,7 +1283,7 @@ export class AntigravityRuntime {
         conv.sandboxMode = sandboxMode;
         conv.writableRoots = writableRoots;
         const hasHistory = fresh && planPrompt(conv, systemIdentity, messages, this.host.config.provider).history.length > 0;
-        const nextTurn = new AcpTurn(this.nextTurnTag(messages), engineMode === 'native');
+        const nextTurn = new AcpTurn(this.nextTurnTag(messages), isNativeFamily(engineMode));
         // 绑定本次会话供超时诊断使用。CHG-20261126-204000-agy-idle-cause-92b178e0
         if (conv.sessionId)
             nextTurn.idleRecovery.dbPath = sessionDbPath(slot.layout.geminiDir, conv.sessionId);
@@ -1324,7 +1341,7 @@ export class AntigravityRuntime {
             bridgeUrl: this.bridge.url,
             engineMode,
             system,
-            ...(engineMode === 'native' ? { toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES) } : {}),
+            ...(isNativeFamily(engineMode) ? { toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES) } : {}),
             registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
             observeConfigOptions: (options) => this.observeSlotCatalog(slot, options, undefined),
             permission: (request) => this.answerPermission(conv, request),
@@ -1342,7 +1359,6 @@ export class AntigravityRuntime {
                 }, mount.listener, 60_000);
                 const loadedId = result.sessionId || persisted.acpSessionId;
                 if (attempt === 0
-                    && engineMode === 'bridge'
                     && conv.tenantKey !== undefined
                     && conv.advertisedTools.length > 0
                     && workerMissedExperiments(slot.layout.logFile, loadedId)) {
@@ -1471,6 +1487,8 @@ export class AntigravityRuntime {
             knownTools: new Map(),
             toolNames: new Set(),
             activeToolSchemas: new Map(),
+            hookDshSchemas: new Map(),
+            hookSeq: 0,
             reportedToolCalls: new Map(),
             opening: false,
             usageSource: undefined,
@@ -1501,10 +1519,17 @@ export class AntigravityRuntime {
         try {
             const preflight = await this.runPreflightSlot(slot);
             await this.bridge.start();
-            const defaultWorkspace = engineMode === 'native'
+            if (engineMode === 'hybrid') {
+                const hookScriptPath = join(dirname(fileURLToPath(import.meta.url)), 'pretool-hook.mjs');
+                prepareHybridHooks(preflight.home, { url: this.bridge.hookUrl, token: this.hookToken, hookScriptPath });
+            }
+            else {
+                cleanupHybridHooks(preflight.home);
+            }
+            const defaultWorkspace = isNativeFamily(engineMode)
                 ? (canonicalizeExistingDir(preflight.workspace) ?? preflight.workspace)
                 : preflight.workspace;
-            const frontCwd = engineMode === 'native' && preferredCwd !== undefined
+            const frontCwd = isNativeFamily(engineMode) && preferredCwd !== undefined
                 ? (canonicalizeExistingDir(preferredCwd) ?? defaultWorkspace)
                 : defaultWorkspace;
             slot.frontCwd = frontCwd;
@@ -1628,7 +1653,7 @@ export class AntigravityRuntime {
             bridgeUrl: this.bridge.url,
             engineMode,
             system,
-            ...(engineMode === 'native' ? { toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES) } : {}),
+            ...(isNativeFamily(engineMode) ? { toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES) } : {}),
             registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
             observeConfigOptions: (options) => this.observeSlotCatalog(slot, options, undefined),
             permission: (request) => this.answerPermission(conv, request),
@@ -1644,7 +1669,6 @@ export class AntigravityRuntime {
                     _meta: mount.sessionMeta,
                 }, mount.listener, 120_000);
                 if (attempt === 0
-                    && engineMode === 'bridge'
                     && conv.tenantKey !== undefined
                     && conv.advertisedTools.length > 0
                     && workerMissedExperiments(slot.layout.logFile, result.sessionId)) {
@@ -1677,6 +1701,127 @@ export class AntigravityRuntime {
             detachBridge(conv, tenant => this.releaseTenant(tenant));
             throw mapError(error);
         }
+    }
+    /** Constant-time check of the per-runtime bearer credential on `POST /hook`. */
+    authorizeHook(bearerToken) {
+        if (bearerToken === undefined)
+            return false;
+        const left = Buffer.from(bearerToken, 'utf8');
+        const right = Buffer.from(this.hookToken, 'utf8');
+        if (left.length !== right.length) {
+            timingSafeEqual(left, left);
+            return false;
+        }
+        return timingSafeEqual(left, right);
+    }
+    /** Find the live `hybrid` conversation matching a `PreToolUse` `conversationId`. */
+    findHybridConversation(conversationId) {
+        if (conversationId === undefined)
+            return undefined;
+        for (const conv of this.conversations.values()) {
+            if (conv.sessionId === conversationId && conv.engineMode === 'hybrid')
+                return conv;
+        }
+        return undefined;
+    }
+    /**
+     * Handle one `PreToolUse` hook call in `hybrid` mode: translate write/edit/run
+     * calls to DSH's real `write`/`edit`/`bash` tools, park them through the live
+     * `AcpTurn`, satisfy `fs-observation-policy` automatically when needed, and
+     * return `{ decision: 'allow', overwrite }` pointing `agy` at a mirrored shadow path.
+     */
+    async handleHook(request) {
+        const conv = this.findHybridConversation(request.conversationId);
+        if (conv === undefined) {
+            return { decision: 'deny', reason: 'No active DSH hybrid session matched this hook call.' };
+        }
+        const turn = conv.turn;
+        if (turn === undefined || turn.finished) {
+            return { decision: 'deny', reason: 'No active DSH turn is waiting for this hook call.' };
+        }
+        const slot = conv.accountId !== undefined ? this.slots.get(conv.accountId) : undefined;
+        if (slot === undefined) {
+            return { decision: 'deny', reason: 'No account slot bound to this hybrid session.' };
+        }
+        const workDir = conv.sessionCwd ?? request.cwd ?? slot.layout.workspace;
+        const translated = translateHookCall(request.toolName, request.args, workDir, conv.hookDshSchemas);
+        if (!translated.ok) {
+            return { decision: 'deny', reason: translated.error };
+        }
+        const callSpec = translated.call;
+        const preEditContent = callSpec.realPath !== undefined ? snapshotPreEditFile(callSpec.realPath) : undefined;
+        const runDshTool = async (name, args) => {
+            return turn.duringTool(async () => {
+                const gated = await this.evaluateToolGate(conv, turn, request.signal);
+                if (gated !== undefined)
+                    return gated;
+                const parked = turn.park(name, args);
+                return this.awaitCall(turn, parked, request.signal);
+            });
+        };
+        const observeViaDshRead = async (realPath) => {
+            const readSchema = conv.hookDshSchemas.get('read');
+            if (readSchema === undefined)
+                return undefined;
+            const props = readSchema.parameters?.properties;
+            const readPathKey = props !== null && typeof props === 'object' && !Array.isArray(props) && Object.hasOwn(props, 'file_path')
+                ? 'file_path'
+                : 'path';
+            return runDshTool('read', { [readPathKey]: realPath });
+        };
+        let dshResult;
+        if (callSpec.append === true && callSpec.realPath !== undefined) {
+            // DSH `write` replaces the entire file; merge existing content before writing.
+            let existing = preEditContent ?? '';
+            if (preEditContent === undefined && existsSync(callSpec.realPath)) {
+                const readRes = await observeViaDshRead(callSpec.realPath);
+                if (readRes !== undefined && readRes.isError !== true)
+                    existing = bridgeResultText(readRes);
+            }
+            const nextArgs = { ...callSpec.dshArgs, content: `${existing}${callSpec.appendContent ?? ''}` };
+            dshResult = await runDshTool(callSpec.dshToolName, nextArgs);
+            if (dshResult.isError === true && needsPriorObservationError(bridgeResultText(dshResult))) {
+                await observeViaDshRead(callSpec.realPath);
+                dshResult = await runDshTool(callSpec.dshToolName, nextArgs);
+            }
+        }
+        else if (callSpec.multiEdits !== undefined && callSpec.multiEdits.length > 1 && callSpec.realPath !== undefined) {
+            const pathProp = Object.hasOwn(callSpec.dshArgs, 'file_path') ? 'file_path' : 'path';
+            let last = { content: [{ type: 'text', text: 'OK' }] };
+            for (const edit of callSpec.multiEdits) {
+                const editArgs = { [pathProp]: callSpec.realPath, ...edit };
+                last = await runDshTool('edit', editArgs);
+                if (last.isError === true && needsPriorObservationError(bridgeResultText(last))) {
+                    await observeViaDshRead(callSpec.realPath);
+                    last = await runDshTool('edit', editArgs);
+                }
+                if (last.isError === true)
+                    break;
+            }
+            dshResult = last;
+        }
+        else {
+            dshResult = await runDshTool(callSpec.dshToolName, callSpec.dshArgs);
+            if (dshResult.isError === true
+                && callSpec.realPath !== undefined
+                && (callSpec.dshToolName === 'edit' || callSpec.dshToolName === 'write')
+                && needsPriorObservationError(bridgeResultText(dshResult))) {
+                await observeViaDshRead(callSpec.realPath);
+                dshResult = await runDshTool(callSpec.dshToolName, callSpec.dshArgs);
+            }
+        }
+        conv.hookSeq += 1;
+        return buildHookOverwriteDecision({
+            toolName: request.toolName,
+            args: request.args,
+            translated: callSpec,
+            dshResult,
+            preEditContent,
+            shadowRoot: join(slot.layout.geminiDir, HYBRID_SHADOW_DIR),
+            sessionTag: conv.tag,
+            workDir,
+            seq: conv.hookSeq,
+        });
     }
     /** Constant-time check of one tenant's current bearer credential. */
     authorizeTenant(tenantKey, bearerToken) {
@@ -1731,9 +1876,14 @@ export class AntigravityRuntime {
         conv.sessionCwd = undefined;
         conv.sandboxMode = undefined;
         conv.writableRoots = [];
+        const resetSlot = conv.accountId !== undefined ? this.slots.get(conv.accountId) : undefined;
+        if (resetSlot !== undefined)
+            cleanupSessionShadow(join(resetSlot.layout.geminiDir, HYBRID_SHADOW_DIR), conv.tag);
         conv.advertisedTools = [];
         conv.advertisedToolNames.clear();
         conv.activeToolSchemas.clear();
+        conv.hookDshSchemas.clear();
+        conv.hookSeq = 0;
         conv.knownTools.clear();
         conv.reportedToolCalls.clear();
         this.resetUsageReading(conv);
@@ -1961,8 +2111,7 @@ export class AntigravityRuntime {
                     const dbPresent = existsSync(dbPath);
                     let verdict;
                     let genChecked = false;
-                    const checkBridgeTools = conv.engineMode === 'bridge'
-                        && conv.tenantKey !== undefined
+                    const checkBridgeTools = conv.tenantKey !== undefined
                         && conv.advertisedTools.length > 0
                         && turn.toolSteps === 0;
                     if (checkBridgeTools) {
@@ -2244,7 +2393,7 @@ export class AntigravityRuntime {
             const blocks = await this.handoff(conv, proc, continuation, false, turn.idleRecovery, signal);
             signal?.throwIfAborted();
             conv.reportedToolCalls.clear();
-            conv.turn = new AcpTurn(this.nextTurnTag(messages), conv.engineMode === 'native');
+            conv.turn = new AcpTurn(this.nextTurnTag(messages), isNativeFamily(conv.engineMode));
             if (conv.sessionId !== undefined)
                 this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
             conv.turn.idleRecovery = turn.idleRecovery;
