@@ -520,9 +520,7 @@ export function answerPermission(state, request, port) {
         return reject('tool name conflict');
     if (reported.serverName !== MCP_SERVER_NAME)
         return reject(`unknown MCP server ${reported.serverName ?? '(none)'}`);
-    const allowedTools = new Set([...state.advertisedToolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME]);
-    if (engineMode === 'bridge')
-        allowedTools.add(READ_TOOL_RESULT_NAME);
+    const allowedTools = new Set([...state.advertisedToolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME, READ_TOOL_RESULT_NAME]);
     if (reported.toolName === undefined || !allowedTools.has(reported.toolName)) {
         return reject(`tool is not offered to this session: ${reported.toolName ?? '(none)'}`);
     }

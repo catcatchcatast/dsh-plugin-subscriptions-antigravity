@@ -448,7 +448,7 @@ export class AcpTurn {
      * @param args - parsed arguments.
      * @returns the parked call.
      */
-    park(name, args) {
+    park(name, args, viaHook = false) {
         const held = this.recoverNoticeHold();
         if (held.length > 0 && !this.relaying)
             this.events.push({ kind: 'text', text: held });
@@ -459,6 +459,7 @@ export class AcpTurn {
             name,
             argumentsJson: JSON.stringify(args),
             result: deferred(),
+            ...(viaHook ? { viaHook: true } : {}),
         };
         this.calls.set(call.id, call);
         this.events.push({ kind: 'park', call });

@@ -22,7 +22,7 @@ import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS, isNativeFamily } from "./config.js";
 import { bridgeResultText, buildHookOverwriteDecision, cleanupHybridHooks, cleanupSessionShadow, HYBRID_SHADOW_DIR, needsPriorObservationError, prepareHybridHooks, snapshotPreEditFile, translateHookCall, } from "./hook-bridge.js";
 import { AcpTurn, idleError, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBridgeToolsMissingFailure, isReanswerFailure, pumpStep, relayNotice, reportsUpstream429, upstreamRequestId } from "./conversation.js";
-import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE_TEXT_BYTES, bridgeSystemIdentity, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, splitReplay, renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, } from "./history.js";
+import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE_TEXT_BYTES, bridgeSystemIdentity, inputPrompt, prepareNativeRequest, splitReplay, renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, } from "./history.js";
 import { labeled } from "./labels.js";
 import { JsonRpcClosedError, JsonRpcRemoteError } from "./jsonrpc.js";
 import { McpBridge } from "./mcp-bridge.js";
@@ -203,13 +203,13 @@ export class AntigravityRuntime {
     baseContextWindow(model) {
         const window = this.contextWindow();
         const discovered = this.catalog.maxTokensFor(model);
-        if (this.engineMode() === 'bridge' && discovered !== undefined && discovered > 0)
+        if (discovered !== undefined && discovered > 0)
             return Math.min(window, discovered);
         if (this.configuredContextWindow() > 0)
             return window;
         if (model.startsWith('gpt-oss'))
             return GPT_OSS_CONTEXT_WINDOW;
-        return discovered !== undefined && discovered > 0 ? Math.min(discovered, window) : window;
+        return window;
     }
     /**
      * Effort one family will actually run at: the nearest offered effort, or the
@@ -1171,10 +1171,9 @@ export class AntigravityRuntime {
         if ((freshSession || resumedFromDisk) && switched && settleMs > 0) {
             await new Promise(resolve => setTimeout(resolve, settleMs));
         }
-        const replayBudget = isNativeFamily(engineMode) ? (slot.preflight?.unlock.status === 'unlocked' ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES) : undefined;
         let blocks;
         if (plan.rebuild) {
-            blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget);
+            blocks = await replayPrompt(plan.history, plan.input, this.host.readImage);
         }
         else {
             blocks = await inputPrompt(plan.input, this.host.readImage, { omitPureToolUpdates: true });
@@ -1205,7 +1204,7 @@ export class AntigravityRuntime {
             this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
         this.lastAccount = slot.layout.id;
         this.pool.touch(slot.layout.id);
-        const waitForFirstResponse = engineMode === 'bridge' && plan.input.some(message => message.role === 'user');
+        const waitForFirstResponse = plan.input.some(message => message.role === 'user');
         this.startPrompt(conv, proc, finalBlocks, waitForFirstResponse, options.signal);
         yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds, requestKey: key });
     }
@@ -1262,8 +1261,7 @@ export class AntigravityRuntime {
             await this.openSession(conv, slot, engineMode, effectiveCwd, reanswerSystem, activeSchemas, tools, proc);
             await this.select(conv, proc, options.model, effort);
             if (plan !== undefined) {
-                const replayBudget = isNativeFamily(engineMode) ? (slot.preflight?.unlock.status === 'unlocked' ? UNLOCKED_REPLAY_BUDGET_BYTES : LOCKED_REPLAY_BUDGET_BYTES) : undefined;
-                blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget);
+                blocks = await replayPrompt(plan.history, plan.input, this.host.readImage);
                 if (engineMode === 'bridge')
                     blocks = addBridgeSystemInstruction(blocks, reanswerSystem, conv.tenantKey !== undefined, plan.history.length > 0);
                 // A later replacement of this session must re-send the full replay, not the
@@ -1293,7 +1291,7 @@ export class AntigravityRuntime {
         conv.turn = nextTurn;
         this.lastAccount = slot.layout.id;
         this.pool.touch(slot.layout.id);
-        this.startPrompt(conv, proc, finalBlocks, engineMode === 'bridge', options.signal);
+        this.startPrompt(conv, proc, finalBlocks, true, options.signal);
         yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(messages), requestKey: state.key ?? '' });
     }
     async tryResumePersistedSession(conv, slot, engineMode, effectiveCwd, system, messages, activeSchemas, proc) {
@@ -1751,13 +1749,7 @@ export class AntigravityRuntime {
         const callSpec = translated.call;
         const preEditContent = callSpec.realPath !== undefined ? snapshotPreEditFile(callSpec.realPath) : undefined;
         const runDshTool = async (name, args) => {
-            return turn.duringTool(async () => {
-                const gated = await this.evaluateToolGate(conv, turn, request.signal);
-                if (gated !== undefined)
-                    return gated;
-                const parked = turn.park(name, args);
-                return this.awaitCall(turn, parked, request.signal);
-            });
+            return turn.duringTool(() => this.parkAndAwaitDshTool(conv, turn, name, args, request.signal, true));
         };
         const observeViaDshRead = async (realPath) => {
             const readSchema = conv.hookDshSchemas.get('read');
@@ -1895,8 +1887,6 @@ export class AntigravityRuntime {
             await closing;
     }
     async handoff(conv, proc, blocks, hasHistory, recovery, signal) {
-        if (conv.engineMode !== 'bridge')
-            return blocks;
         const { parts, final } = splitReplay(blocks, hasHistory);
         if (parts.length === 0)
             return final;
@@ -1920,12 +1910,10 @@ export class AntigravityRuntime {
     }
     startPrompt(conv, proc, blocks, waitForFirstResponse = false, signal, retryInput = blocks) {
         const turn = conv.turn;
-        if (conv.engineMode === 'bridge') {
-            const bytes = blocks.reduce((sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text) : 0), 0);
-            if (bytes > BRIDGE_TEXT_BYTES) {
-                turn.events.push({ kind: 'error', error: new LlmError(`Bridge input requires ${bytes} UTF-8 bytes, exceeding the ${BRIDGE_TEXT_BYTES}-byte ACP input budget. Compact the DSH context before replay.`, 'CONTEXT_WINDOW_EXCEEDED') });
-                return;
-            }
+        const bytes = blocks.reduce((sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text) : 0), 0);
+        if (bytes > BRIDGE_TEXT_BYTES) {
+            turn.events.push({ kind: 'error', error: new LlmError(`Bridge input requires ${bytes} UTF-8 bytes, exceeding the ${BRIDGE_TEXT_BYTES}-byte ACP input budget. Compact the DSH context before replay.`, 'CONTEXT_WINDOW_EXCEEDED') });
+            return;
         }
         const generation = ++conv.promptGen;
         turn.retryInput = retryInput;
@@ -2095,8 +2083,8 @@ export class AntigravityRuntime {
                 parkSettleMs: this.host.config.parkSettleMs,
                 maxContinuations: this.longDecodeContinuations(),
                 holdZeroThoughtText,
-                continuePrompt: () => this.startPrompt(conv, proc, [{ type: 'text', text: CONTINUE_PROMPT }], conv.engineMode === 'bridge', options.signal, turn.retryInput),
-                continueAfterPermissionDenial: denials => this.startPrompt(conv, proc, [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }], conv.engineMode === 'bridge', options.signal),
+                continuePrompt: () => this.startPrompt(conv, proc, [{ type: 'text', text: CONTINUE_PROMPT }], true, options.signal, turn.retryInput),
+                continueAfterPermissionDenial: denials => this.startPrompt(conv, proc, [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }], true, options.signal),
                 cancel: () => {
                     if (conv.sessionId !== undefined)
                         proc.cancel(conv.sessionId);
@@ -2341,24 +2329,22 @@ export class AntigravityRuntime {
         if (turn.upstreamStopped)
             return true;
         const toolDelta = consumeToolDelta(conv, tools);
-        if (conv.engineMode === 'bridge') {
-            const recovery = turn.idleRecovery;
-            // 以 DSH 确认的执行结果计进展，已执行工具的重放记录独立保留。CHG-20261127-132000-agy-idle-progress-340ca1ec
-            for (const { call, message } of groups) {
-                if (LIVE_QUERY_TOOLS.has(call.name)) {
-                    if (message.isError)
-                        continue;
-                    const key = digest([call.name, message.content]);
-                    if (recovery.queryResults.has(key))
-                        continue;
-                    recovery.queryResults.add(key);
-                }
-                else {
-                    recovery.completed.push({ name: call.name, argumentsJson: call.argumentsJson });
-                }
-                if (!message.isError)
-                    recovery.retries = 0;
+        const recovery = turn.idleRecovery;
+        // 以 DSH 确认的执行结果计进展，已执行工具的重放记录独立保留。CHG-20261127-132000-agy-idle-progress-340ca1ec
+        for (const { call, message } of groups) {
+            if (LIVE_QUERY_TOOLS.has(call.name)) {
+                if (message.isError)
+                    continue;
+                const key = digest([call.name, message.content]);
+                if (recovery.queryResults.has(key))
+                    continue;
+                recovery.queryResults.add(key);
             }
+            else {
+                recovery.completed.push({ name: call.name, argumentsJson: call.argumentsJson });
+            }
+            if (!message.isError)
+                recovery.retries = 0;
         }
         turn.modelSignal = signal;
         const ended = turn.finished || !this.isTurnLive(turn);
@@ -2375,16 +2361,17 @@ export class AntigravityRuntime {
                 continuation.push(...await inputPrompt([message], this.host.readImage), ...tail);
             }
             else {
-                const result = await this.toBridgeResult(conv, call.id, call.name, message.content, message.isError === true, promptTextBytes(tail));
-                if (conv.engineMode === 'bridge') {
-                    if (continuation.length)
-                        continuation.push({ type: 'text', text: '\n\n' });
-                    continuation.push(bridgeContextBlock(`<tool_result id="${call.id}"${result.isError ? ' error="true"' : ''}>\n`));
-                    for (const block of result.content) {
-                        continuation.push(block.type === 'text' ? bridgeContextBlock(block.text) : block);
-                    }
-                    continuation.push({ type: 'text', text: '\n</tool_result>' }, ...tail);
+                const result = await this.toBridgeResult(call.id, call.name, message.content, message.isError === true, promptTextBytes(tail), call.viaHook === true);
+                const retryContent = call.viaHook === true
+                    ? boundBridgeContent(call.name, result.content, promptTextBytes(tail), result.isError === true)
+                    : result.content;
+                if (continuation.length)
+                    continuation.push({ type: 'text', text: '\n\n' });
+                continuation.push(bridgeContextBlock(`<tool_result id="${call.id}"${result.isError ? ' error="true"' : ''}>\n`));
+                for (const block of retryContent) {
+                    continuation.push(block.type === 'text' ? bridgeContextBlock(block.text) : block);
                 }
+                continuation.push({ type: 'text', text: '\n</tool_result>' }, ...tail);
                 result.content.push(...tail);
                 call.result.resolve(result);
             }
@@ -2397,7 +2384,7 @@ export class AntigravityRuntime {
             if (conv.sessionId !== undefined)
                 this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
             conv.turn.idleRecovery = turn.idleRecovery;
-            this.startPrompt(conv, proc, blocks, conv.engineMode === 'bridge', signal);
+            this.startPrompt(conv, proc, blocks, true, signal);
         }
         else {
             if (continuation.length)
@@ -2424,7 +2411,7 @@ export class AntigravityRuntime {
      * a suffix over three quarters of the ceiling is kept whole and can carry the result past it.
      * @returns the bridge result.
      */
-    async toBridgeResult(conv, resultId, toolName, content, isError, reservedBytes = 0) {
+    async toBridgeResult(resultId, toolName, content, isError, reservedBytes = 0, viaHook = false) {
         const items = [];
         for (const block of content) {
             if (block.type === 'text') {
@@ -2446,9 +2433,13 @@ export class AntigravityRuntime {
         }
         if (items.length === 0)
             items.push({ type: 'text', text: '(no output)' });
+        // Hook calls replay through shadow files/logs instead of MCP, so they are not capped at MCP's 10 KiB limit.
+        if (viaHook) {
+            return { content: items, ...isError ? { isError: true } : {} };
+        }
         const textParts = content.flatMap(block => block.type === 'text' && block.text.length > 0 ? [block.text] : []);
         const textBytes = textParts.reduce((sum, part) => sum + Buffer.byteLength(part, 'utf8'), 0);
-        if (textBytes <= bridgeTextBudgetBytes(reservedBytes) || conv.engineMode !== 'bridge') {
+        if (textBytes <= bridgeTextBudgetBytes(reservedBytes)) {
             return { content: boundBridgeContent(toolName, items, reservedBytes, isError), ...isError ? { isError: true } : {} };
         }
         const notice = [
@@ -2494,10 +2485,7 @@ export class AntigravityRuntime {
         const conv = tenantKey === undefined ? undefined : this.tenants.get(tenantKey);
         if (conv === undefined)
             return [];
-        const tools = [...conv.advertisedTools, AWAIT_TOOL, CALL_TOOL];
-        if (conv.engineMode === 'bridge')
-            tools.push(READ_TOOL_RESULT);
-        return tools;
+        return [...conv.advertisedTools, AWAIT_TOOL, CALL_TOOL, READ_TOOL_RESULT];
     }
     /**
      * Judge the `gen_metadata` row of the generation that is about to run one
@@ -2625,7 +2613,7 @@ export class AntigravityRuntime {
         if (turn === undefined || turn.finished) {
             return { content: [{ type: 'text', text: 'No harness turn is waiting for this tool call.' }], isError: true };
         }
-        const knownNames = new Set([...conv.toolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME, ...(conv.engineMode === 'bridge' ? [READ_TOOL_RESULT_NAME] : [])]);
+        const knownNames = new Set([...conv.toolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME, READ_TOOL_RESULT_NAME]);
         const resolveName = (name) => stripAgentToolPrefix(name, knownNames);
         const canonicalRequestName = resolveName(request.name);
         if (canonicalRequestName === CALL_TOOL_NAME) {
@@ -2646,9 +2634,23 @@ export class AntigravityRuntime {
         }
         return turn.duringTool(() => this.dispatchToolCall(conv, turn, canonicalRequestName, request.arguments, request.signal));
     }
+    /** Shared DSH tool park path: replay guard + degraded-route gate + park + await. */
+    async parkAndAwaitDshTool(conv, turn, name, args, signal, viaHook = false) {
+        const recovery = turn.idleRecovery;
+        if (recovery.beforeRetry && recovery.completed.some((call, index) => index < recovery.beforeRetry && call.name === name && isDeepStrictEqual(JSON.parse(call.argumentsJson), args))) {
+            const message = `自动续接请求再次执行已完成的工具 ${name}（参数相同）。请确认是否需要再执行一次。`;
+            turn.onUpstreamRetry?.(idleError(message));
+            return { content: [{ type: 'text', text: message }], isError: true };
+        }
+        const gated = await this.evaluateToolGate(conv, turn, signal);
+        if (gated !== undefined)
+            return gated;
+        const call = turn.park(name, args, viaHook);
+        return this.awaitCall(turn, call, signal);
+    }
     async dispatchToolCall(conv, turn, name, rawArguments, signal) {
         const args = sanitizeMcpToolArguments(rawArguments, conv.activeToolSchemas.get(name));
-        if (conv.engineMode === 'bridge' && name === READ_TOOL_RESULT_NAME)
+        if (name === READ_TOOL_RESULT_NAME)
             return this.readToolResult(conv, args);
         if (name === AWAIT_TOOL_NAME) {
             const callId = typeof args.call_id === 'string' ? args.call_id : '';
@@ -2665,17 +2667,7 @@ export class AntigravityRuntime {
         const validationError = validateRequiredToolArguments(schema, args);
         if (validationError !== undefined)
             return { content: [{ type: 'text', text: validationError }], isError: true };
-        const recovery = turn.idleRecovery;
-        if (recovery.beforeRetry && recovery.completed.some((call, index) => index < recovery.beforeRetry && call.name === name && isDeepStrictEqual(JSON.parse(call.argumentsJson), args))) {
-            const message = `自动续接请求再次执行已完成的工具 ${name}（参数相同）。请确认是否需要再执行一次。`;
-            turn.onUpstreamRetry?.(idleError(message));
-            return { content: [{ type: 'text', text: message }], isError: true };
-        }
-        const gated = await this.evaluateToolGate(conv, turn, signal);
-        if (gated !== undefined)
-            return gated;
-        const call = turn.park(name, args);
-        return this.awaitCall(turn, call, signal);
+        return this.parkAndAwaitDshTool(conv, turn, name, args, signal, false);
     }
     readToolResult(conv, args) {
         const resultId = typeof args.result_id === 'string' ? args.result_id : '';

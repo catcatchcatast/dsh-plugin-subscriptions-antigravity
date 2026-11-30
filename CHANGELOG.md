@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.14-local.16
+
+- 同步 [bridge `31e49ac2`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/31e49ac29a0ff7ec0fdfaf3156c5ee3f3c8e0b19)：空闲恢复、历史交接和工具结果分页不再只限于 bridge 模式；hybrid 工具钩子可保留完整命令输出。
+- Share idle recovery, handoff, tool-result paging and tool checks across engine modes.
+
 ## 0.9.14-local.15
 
 - 同步 [bridge `bec86617`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/bec866174caa404e0076201cca567d8cbc31dc1a)：默认引擎由 `bridge` 改为 `hybrid`；`bridge` 与 `native` 保留，但上游不再推荐。
