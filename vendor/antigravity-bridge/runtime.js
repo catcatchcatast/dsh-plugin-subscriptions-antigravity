@@ -26,7 +26,7 @@ import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE
 import { labeled } from "./labels.js";
 import { JsonRpcClosedError, JsonRpcRemoteError } from "./jsonrpc.js";
 import { McpBridge } from "./mcp-bridge.js";
-import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, readVersion, resolveAgyBinary, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
+import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, GPT_OSS_CONTEXT_WINDOW, readVersion, resolveAgyBinary, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
 import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota } from "./quota.js";
 import { RouteHealth } from "./route-health.js";
 import { binaryDigest, pluginBuildDigest } from "./run-fingerprint.js";
@@ -38,7 +38,25 @@ import { delay, digest, KeyedMutex } from "./util.js";
 // The tool-bridge helpers stay importable from this module for existing consumers.
 export { boundBridgeContent, boundBridgeToolText, bridgeTextBudgetBytes, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, } from "./tool-bridge.js";
 // These DSH queries can return new data with identical arguments after a model stall.
-const LIVE_QUERY_TOOLS = new Set(['job_output', 'job_list', 'list_agents', 'read', 'glob', 'grep']);
+const LIVE_QUERY_TOOLS = new Set([
+    'job_output', 'job_list', 'list_agents', 'read', 'glob', 'grep',
+    'web_search', 'web_fetch', 'todo_read',
+]);
+const READ_ONLY_MCP_LEAF = /^(?:take_snapshot|take_screenshot|get_|list_|read_|search_|query_|find_|fetch_|inspect_|describe_|check_|status(?:$|_)|view_|show_)/i;
+function isLiveQueryTool(name, schema) {
+    if (LIVE_QUERY_TOOLS.has(name))
+        return true;
+    const annotations = schema?.annotations;
+    if (annotations?.readOnlyHint === true)
+        return true;
+    if (name.startsWith('mcp__')) {
+        const idx = name.lastIndexOf('__');
+        const leaf = idx >= 0 ? name.slice(idx + 2) : name;
+        if (READ_ONLY_MCP_LEAF.test(leaf))
+            return true;
+    }
+    return false;
+}
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
 export const DEFAULT_RELAY_AFTER_MS = 85_000;
 /** Automatic re-answers granted for one identical request before a degraded answer is delivered as it is. Matches the harness request-retry budget so the plugin never gives up while DSH would still retry. */
@@ -175,14 +193,16 @@ export class AntigravityRuntime {
         return this.overrides.contextWindow ?? current(this.host.config.contextWindow);
     }
     /**
-     * Declared context window of every family.
+     * Declared context window of every family. Defaults to 1M (`UNLOCKED_CONTEXT_WINDOW`)
+     * when auto (`0`) so DSH's pressure pruner / auto-compaction never pre-empts
+     * `agy`'s own native compaction (e.g. `512K` -> ~450K).
      * @returns tokens.
      */
     contextWindow() {
         const configured = this.configuredContextWindow();
         if (configured > 0)
             return configured;
-        return this.primaryPreflight()?.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW;
+        return UNLOCKED_CONTEXT_WINDOW;
     }
     /**
      * Declared context window of one family: a global default, narrowed by every
@@ -897,6 +917,9 @@ export class AntigravityRuntime {
             throw new LlmError(labeled('AUTH', NO_ACCOUNT_MESSAGE), 'AUTH');
         }
         const declaredPurpose = options.purpose;
+        if (declaredPurpose === 'compaction') {
+            throw new LlmError(labeled('COMPACTION_DISABLED', '已对 Antigravity / Google 模型禁用 DSH 压缩，上下文压缩由 agy 原生接管。'), 'COMPACTION_DISABLED');
+        }
         const purpose = declaredPurpose !== undefined && declaredPurpose.length > 0 ? declaredPurpose : MAIN_PURPOSE;
         const scope = options.sessionId ?? `anon-${randomBytes(6).toString('hex')}`;
         const key = `${scope}|${purpose}`;
@@ -1204,8 +1227,7 @@ export class AntigravityRuntime {
             this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
         this.lastAccount = slot.layout.id;
         this.pool.touch(slot.layout.id);
-        const waitForFirstResponse = plan.input.some(message => message.role === 'user');
-        this.startPrompt(conv, proc, finalBlocks, waitForFirstResponse, options.signal);
+        this.startPrompt(conv, proc, finalBlocks, true, options.signal);
         yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds, requestKey: key });
     }
     /**
@@ -2332,7 +2354,8 @@ export class AntigravityRuntime {
         const recovery = turn.idleRecovery;
         // 以 DSH 确认的执行结果计进展，已执行工具的重放记录独立保留。CHG-20261127-132000-agy-idle-progress-340ca1ec
         for (const { call, message } of groups) {
-            if (LIVE_QUERY_TOOLS.has(call.name)) {
+            const schema = conv.activeToolSchemas?.get(call.name) ?? conv.hookDshSchemas?.get(call.name);
+            if (isLiveQueryTool(call.name, schema)) {
                 if (message.isError)
                     continue;
                 const key = digest([call.name, message.content]);
@@ -2343,8 +2366,10 @@ export class AntigravityRuntime {
             else {
                 recovery.completed.push({ name: call.name, argumentsJson: call.argumentsJson });
             }
-            if (!message.isError)
+            if (!message.isError) {
                 recovery.retries = 0;
+                recovery.beforeRetry = 0;
+            }
         }
         turn.modelSignal = signal;
         const ended = turn.finished || !this.isTurnLive(turn);

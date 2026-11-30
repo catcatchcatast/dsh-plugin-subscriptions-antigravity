@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.14-local.17
+
+- 同步 [bridge `9ecdae30`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/9ecdae3030772d2a39dab46d836f968ff395bded)：Google 上下文压缩交由 agy；重建回合也启用空闲恢复，工具取得进展后重置重试计数，并支持恢复后重新执行只读 MCP 查询。
+- Let agy handle compaction; arm idle recovery on rebuilt turns and recognize progress from read-only queries.
+
 ## 0.9.14-local.16
 
 - 同步 [bridge `31e49ac2`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/31e49ac29a0ff7ec0fdfaf3156c5ee3f3c8e0b19)：空闲恢复、历史交接和工具结果分页不再只限于 bridge 模式；hybrid 工具钩子可保留完整命令输出。
