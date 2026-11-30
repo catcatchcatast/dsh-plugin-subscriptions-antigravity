@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.14-local.15
+
+- 同步 [bridge `bec86617`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/bec866174caa404e0076201cca567d8cbc31dc1a)：默认引擎由 `bridge` 改为 `hybrid`；`bridge` 与 `native` 保留，但上游不再推荐。
+- Hybrid is now the default. Explicit engine selections still take precedence.
+
 ## 0.9.14-local.14
 
 - 同步 [bridge `679a1d3d`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/679a1d3d8040a37e01abf6da322b12dccc55e6c8)。新增可选 `engineMode: hybrid`：使用默认 agy Agent，原生读取和搜索，写入、编辑和命令执行通过 PreToolUse 交给 DSH；默认仍为 `bridge`。

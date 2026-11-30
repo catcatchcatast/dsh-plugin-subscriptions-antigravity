@@ -247,13 +247,13 @@ export class AntigravityRuntime {
     }
     /**
      * Active ACP agent engine mode: the settings-card override, then the volatile
-     * config field, then `bridge`.
+     * config field, then `hybrid`.
      * @returns the active engine mode.
      */
     engineMode() {
         return this.overrides.engineMode
             ?? asEngineMode(current(this.host.config.engineMode))
-            ?? 'bridge';
+            ?? 'hybrid';
     }
     providerHidden() {
         return accountVisibleModels(this.overrides.hiddenModels ?? current(this.host.config.hiddenModels));

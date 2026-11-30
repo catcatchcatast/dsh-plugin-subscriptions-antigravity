@@ -21,20 +21,22 @@ export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 export const DEGRADE_ACTIONS = ['observe', 'truncation', 'legacy'];
 /**
  * How the plugin runs the Antigravity ACP agent:
- * - `bridge`: launch `agy acp --agent dsh-bridge-scoped`, disabling built-in
- *   tools so DSH owns the system prompt and every tool call. Note: `agy 1.5.17+`
- *   tags custom-agent trajectories with `request_type: "custom_agent"`, which
- *   upstream bills at a higher quota multiplier than the default agent.
- * - `native`: launch `agy acp` without `--agent` (default agent, standard
- *   `request_type: "agent"` quota rate) using its built-in workspace tools
- *   (`read_file`, `edit_file`, `write_file`, `run_command`, etc.) in the
- *   session working directory, exposing non-overlapping DSH tools on MCP.
- * - `hybrid`: launch `agy acp` without `--agent` (standard 1x rate, single tool
- *   schema set); read-only and search tools run natively in `agy`, while write,
- *   edit, and command-execution tools are transparently intercepted by a
- *   `PreToolUse` hook, executed by DSH, and replayed via mirrored shadow paths.
+ * - `hybrid` (default, recommended): launch `agy acp` without `--agent`
+ *   (standard 1x rate, single tool schema set); read-only and search tools run
+ *   natively in `agy`, while write, edit, and command-execution tools are
+ *   transparently intercepted by a `PreToolUse` hook, executed by DSH, and
+ *   replayed via mirrored shadow paths.
+ * - `bridge` (not recommended): launch `agy acp --agent dsh-bridge-scoped`,
+ *   disabling built-in tools so DSH owns the system prompt and every tool call.
+ *   Note: `agy 1.5.17+` tags custom-agent trajectories with
+ *   `request_type: "custom_agent"`, which upstream bills at a higher quota
+ *   multiplier than the default agent.
+ * - `native` (not recommended): launch `agy acp` without `--agent` (default
+ *   agent, standard `request_type: "agent"` quota rate) using its built-in
+ *   workspace tools (`read_file`, `edit_file`, `write_file`, `run_command`,
+ *   etc.) directly without routing mutations/commands through DSH.
  */
-export const ENGINE_MODES = ['bridge', 'native', 'hybrid'];
+export const ENGINE_MODES = ['hybrid', 'bridge', 'native'];
 /** True for modes that run `agy acp` on the default agent without `--agent`. */
 export function isNativeFamily(mode) {
     return mode === 'native' || mode === 'hybrid';
@@ -79,7 +81,7 @@ export const Config = z.object({
     warmup: z.boolean().default(true),
     quotaTtlMs: z.number().step(1).min(5_000).default(120_000),
     degradeAction: maybeVolatile(z.union(DEGRADE_ACTIONS).default('truncation')),
-    engineMode: maybeVolatile(z.union(ENGINE_MODES).default('bridge')),
+    engineMode: maybeVolatile(z.union(ENGINE_MODES).default('hybrid')),
     // The published schemastery declarations type `.volatile()` fields as plain values.
 });
 /**
