@@ -1,3 +1,4 @@
+// 变更追溯：CHANGELOG.md#0914-local20
 /**
  * Proxy routing for every outbound subscription request. When a proxy is
  * configured, {@link proxiedFetch} attaches an undici {@link ProxyAgent} as the
@@ -15,7 +16,7 @@
  */
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net'
+import { getDefaultAutoSelectFamilyAttemptTimeout, isIP, setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net'
 import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { parseJsonText } from './json-text.js'
@@ -187,13 +188,21 @@ export function parseProxyUrl(raw: string): URL {
   try {
     url = new URL(raw)
   } catch {
-    throw new Error(`proxy URL "${raw}" is not a valid URL`)
+    throw new Error('proxy URL is not a valid URL')
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error(`proxy URL must use the http:// or https:// scheme (got "${raw}")`)
+    throw new Error('proxy URL must use the http:// or https:// scheme')
   }
   if (url.hostname === '') throw new Error('proxy URL must include a host')
   return url
+}
+
+function bypassEntry(raw: string): string {
+  let entry = raw.trim().toLowerCase()
+  if (entry.includes('://')) {
+    try { entry = new URL(entry).hostname } catch { return '' }
+  }
+  return entry.replace(/:\d+$/, '')
 }
 
 /**
@@ -205,16 +214,7 @@ export function parseProxyUrl(raw: string): URL {
 export function matchesBypass(hostname: string, entries: readonly string[]): boolean {
   const host = hostname.toLowerCase()
   for (const raw of entries) {
-    let entry = raw.trim().toLowerCase()
-    if (entry === '') continue
-    if (entry.includes('://')) {
-      try {
-        entry = new URL(entry).hostname
-      } catch {
-        continue
-      }
-    }
-    entry = entry.replace(/:\d+$/, '')
+    const entry = bypassEntry(raw)
     if (entry === '' || entry === '*') continue
     if (entry.startsWith('*.')) {
       if (host.endsWith(entry.slice(1))) return true
@@ -227,30 +227,67 @@ export function matchesBypass(hostname: string, entries: readonly string[]): boo
 
 /** Validate and normalize one config (throws with a user-facing message). */
 function normalizeConfig(input: ProxyInput): ProxyConfig {
-  const url = input.url.trim()
+  let url = input.url.trim()
   if (input.enabled && url === '') {
     throw new Error('a proxy URL is required when the proxy is enabled')
   }
-  if (url !== '') parseProxyUrl(url)
+  let username = input.username?.trim()
+  let password = input.password
+  if (url !== '') {
+    const parsed = parseProxyUrl(url)
+    if (parsed.username || parsed.password) {
+      try {
+        username ??= decodeURIComponent(parsed.username)
+        password = password === undefined ? decodeURIComponent(parsed.password) : password
+      } catch {
+        throw new Error('proxy URL has invalid user info encoding')
+      }
+      parsed.username = ''
+      parsed.password = ''
+      url = parsed.toString()
+    }
+  }
   const bypass = Array.from(new Set((input.bypass ?? [])
     .map(entry => entry.trim())
     .filter(entry => entry !== '')))
   return {
     enabled: input.enabled,
     url,
-    ...input.username !== undefined && input.username !== '' ? { username: input.username.trim() } : {},
-    ...input.password !== undefined && input.password !== '' && input.password !== null ? { password: input.password } : {},
+    ...username ? { username } : {},
+    ...password ? { password } : {},
     bypass,
   }
 }
 
 /** Build the undici agent for a config (throws on an unusable URL). */
-function buildAgent(cfg: ProxyConfig): ProxyAgent | undefined {
-  if (!cfg.enabled || cfg.url === '') return undefined
+function authenticatedProxyUrl(cfg: ProxyConfig): string {
   const url = parseProxyUrl(cfg.url)
   if (cfg.username !== undefined) url.username = cfg.username
   if (cfg.password !== undefined) url.password = cfg.password
-  return new ProxyAgent(url.toString())
+  return url.toString()
+}
+
+function buildAgent(cfg: ProxyConfig): ProxyAgent | undefined {
+  return cfg.enabled && cfg.url !== '' ? new ProxyAgent(authenticatedProxyUrl(cfg)) : undefined
+}
+
+/** Load the shared policy before the bridge can warm up or spawn a child. */
+export async function prepareAgySubscriptionProxy(): Promise<void> {
+  await ensureReady()
+}
+
+/** Resolve the current subscription override for this agy child only. */
+export function agySubscriptionProxy(env: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const cfg = current
+  const proxyNames = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']
+  if (!cfg.enabled || agent === undefined || proxyNames.some(name => env[name])) return env
+  const url = authenticatedProxyUrl(cfg)
+  const bypass = ['127.0.0.1', 'localhost', '::1', ...cfg.bypass.map(bypassEntry)
+    .filter(entry => isIP(entry.replace(/^\[(.+)\]$/, '$1')) || /^(?:\*\.)?[a-z\d_-]+(?:\.[a-z\d_-]+)*\.?$/.test(entry))
+    // Go's leading dot matches only subdomains, just like the setting's '*.' form.
+    .map(entry => entry.startsWith('*.') ? entry.slice(1) : entry.replace(/^\[(.+)\]$/, '$1'))]
+  const noProxy = [...new Set(bypass)].join(',')
+  return { ...env, ...Object.fromEntries(proxyNames.map(name => [name, url])), NO_PROXY: noProxy, no_proxy: noProxy }
 }
 
 /** Swap in a config and its agent; a failed agent falls back to host routing. */

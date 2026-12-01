@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-subscriptions",
-  "version": "0.9.14-local.17",
+  "version": "0.9.14-local.20",
   "description": "ChatGPT, Claude, Grok and Copilot subscriptions, with Google models served by the Antigravity CLI bridge.",
   "license": "MIT",
   "repository": {
@@ -33,12 +33,13 @@
       "default": "./lib/client.js"
     },
     "./package.json": "./package.json",
-    "./antigravity-bridge": "./vendor/antigravity-bridge/index.js"
+    "./antigravity-bridge": "./agy-bridge-entry.js"
   },
   "files": [
     "lib",
     "LICENSES",
     "cordis.patch.yml",
+    "agy-bridge-entry.js",
     "vendor/antigravity-bridge"
   ],
   "dsh": {

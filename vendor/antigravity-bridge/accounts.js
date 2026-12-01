@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { defaultHome, prepareHome } from "./preflight.js";
+import { defaultHome, mergeGoDebug, prepareHome } from "./preflight.js";
 /** Id of the implicit account that reuses this machine's own login. */
 export const SYSTEM_ACCOUNT_ID = 'default';
 /** Remark shown for the machine account until the user names it. */
@@ -304,12 +304,21 @@ export function accountProfileOf(layout, declaredDisplayName) {
  * Environment one account's CLI processes inherit, merged over the parent base.
  * @param layout - account layout.
  * @param platform - target platform, injectable for tests.
+ * @param defaults - optional provider-level proxy and HTTP/2 defaults.
  * @returns the environment overlay.
  */
-export function accountEnv(layout, platform = process.platform) {
+export function accountEnv(layout, platform = process.platform, defaults) {
     // Declared extras come first so the isolation variables below always win: a
     // profile `env.HOME` must never point two accounts at one credential store.
-    const env = { ...layout.env };
+    let merged = { ...layout.env };
+    const defaultProxy = defaults?.proxy?.trim() ?? '';
+    if (defaultProxy.length > 0 && proxyUrlFromEnv(merged).length === 0) {
+        merged = envWithProxy(merged, defaultProxy);
+    }
+    const env = { ...merged };
+    if (defaults?.disableHttp2 === true) {
+        env.GODEBUG = mergeGoDebug(env.GODEBUG, 'http2client=0');
+    }
     if (!layout.system) {
         env.HOME = layout.homeDir;
         // Without a session bus the keyring implementation cannot reach a desktop
@@ -324,7 +333,6 @@ export function ensureLayout(layout) {
     mkdirSync(layout.homeDir, { recursive: true });
     prepareHome(layout.geminiDir, layout.homeDir);
 }
-
 /**
  * Priority-first, weighted load-balancing scheduler over the account layouts:
  * 1. Keeps per-family and independent Argon cooldowns.

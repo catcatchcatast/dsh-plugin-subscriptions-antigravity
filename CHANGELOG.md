@@ -1,5 +1,21 @@
 # 变更记录
 
+## 0.9.14-local.20
+
+- 同步 [bridge `3a69acf3`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/3a69acf3d2962e08bc29c3884e0d96782825e487)：hybrid 模式支持在回合中途追加引导，仅在检测到哨兵并触发 `PostInvocation` 时通过 `injectSteps` 注入。
+- Hybrid mode supports mid-turn steering through sentinel-gated `PostInvocation` `injectSteps`.
+
+## 0.9.14-local.19
+
+- 同步 [bridge `312eb2b6`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/312eb2b6)：加入 L4 流空闲代理并复用订阅代理出口；`disableHttp2` 默认改为 `false`。
+- Add the L4 stream idle proxy with Subscriptions egress. `disableHttp2` now defaults to `false`.
+
+## 0.9.14-local.18
+
+- 同步 [bridge `4b3de3f7`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/4b3de3f7c1300fc51f408c29b80dc841ceeebd23)。新启动的 `agy` 进程复用订阅代理，bridge 或账号显式设置的代理优先。代理凭据不会出现在设置查询响应或 bridge 状态中。
+- New `agy` processes inherit the enabled Subscriptions proxy unless the bridge or account sets its own. Proxy credentials are not returned in settings lookups or bridge status.
+- bridge 新增 `proxy` 和 `disableHttp2` 设置；`disableHttp2` 默认开启，可设为 `false` 以允许 HTTP/2。 The bridge adds `proxy` and `disableHttp2`; set `disableHttp2: false` to allow HTTP/2.
+
 ## 0.9.14-local.17
 
 - 同步 [bridge `9ecdae30`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/9ecdae3030772d2a39dab46d836f968ff395bded)：Google 上下文压缩交由 agy；重建回合也启用空闲恢复，工具取得进展后重置重试计数，并支持恢复后重新执行只读 MCP 查询。

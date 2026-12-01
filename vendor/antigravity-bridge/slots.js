@@ -12,14 +12,16 @@ import { accountEnv } from "./accounts.js";
  * @param layout - account layout the slot serves.
  * @returns the new slot.
  */
-export function newSlot(layout) {
+export function newSlot(layout, envDefaults) {
     return {
         layout,
-        env: accountEnv(layout),
+        env: accountEnv(layout, undefined, envDefaults),
         preflight: undefined,
         preflightPromise: undefined,
         process: undefined,
         starting: undefined,
+        streamProxy: undefined,
+        streamProxyKey: undefined,
         engineMode: undefined,
         frontCwd: undefined,
         state: 'idle',
@@ -42,9 +44,9 @@ export function newSlot(layout) {
  * @returns true when the environment overlay changed, so the caller can restart
  * a running ACP front that would otherwise keep the old one.
  */
-export function rebaseSlot(slot, layout) {
+export function rebaseSlot(slot, layout, envDefaults) {
     slot.layout = layout;
-    const nextEnv = accountEnv(layout);
+    const nextEnv = accountEnv(layout, undefined, envDefaults);
     const envChanged = JSON.stringify(slot.env) !== JSON.stringify(nextEnv);
     slot.env = nextEnv;
     return envChanged;

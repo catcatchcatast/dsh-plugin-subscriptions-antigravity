@@ -101,8 +101,9 @@ export function liveAccounts(config, catalogIds) {
  * Plugin entry.
  * @param ctx - plugin context.
  * @param config - validated configuration.
+ * @param resolveChildEnv - optional host-only proxy policy for new children.
  */
-export function apply(ctx, config) {
+export function apply(ctx, config, resolveChildEnv = env => env) {
     const subprocess = ctx.get('subprocess');
     const attachments = () => ctx.get('attachments');
     // Normalize the stored shape before anything reads it: the account list is
@@ -126,6 +127,10 @@ export function apply(ctx, config) {
         ...(config.hiddenModels !== undefined ? { hiddenModels: config.hiddenModels } : {}),
         degradeAction: config.degradeAction,
         engineMode: config.engineMode,
+        proxy: config.proxy,
+        disableHttp2: config.disableHttp2,
+        streamIdleTimeoutSec: config.streamIdleTimeoutSec,
+        streamMidTimeoutSec: config.streamMidTimeoutSec,
         displayName: config.displayName,
         modelDisplayNames: config.modelDisplayNames,
     };
@@ -133,13 +138,15 @@ export function apply(ctx, config) {
     // credential store separate; callers pass that overlay, and an omitted
     // overlay keeps the legacy behaviour of running under the real home.
     const systemEnv = { HOME: homedir() };
+    let runtime;
+    const childEnvOpts = () => ({ disableHttp2: runtime?.disableHttp2() ?? (current(runtimeConfig.disableHttp2) === true) });
     const spawnAcp = (argv, cwd, env) => {
         const handle = subprocess.spawn({
             argv,
             cwd,
             stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
             graceMs: 5_000,
-            env: agyChildEnv(env ?? systemEnv),
+            env: agyChildEnv(env ?? systemEnv, childEnvOpts()),
         });
         if (handle.stdin === undefined || handle.stdout === undefined)
             throw new Error('antigravity-acp: ACP process has no stdio pipes');
@@ -158,7 +165,7 @@ export function apply(ctx, config) {
             stdio: { stdin: 'ignore', stdout: { maxBytes: 8 * 1024 * 1024 }, stderr: { maxBytes: 256 * 1024 } },
             graceMs: 3_000,
             signal: AbortSignal.timeout(timeoutMs),
-            env: agyChildEnv({ ...(env ?? systemEnv), PYTHONUTF8: '1' }),
+            env: agyChildEnv(resolveChildEnv({ ...(env ?? systemEnv), PYTHONUTF8: '1' }), childEnvOpts()),
         });
         const outcome = await handle.done;
         return {
@@ -181,10 +188,11 @@ export function apply(ctx, config) {
             return undefined;
         }
     };
-    const runtime = new AntigravityRuntime({
+    runtime = new AntigravityRuntime({
         config: runtimeConfig,
         spawnAcp,
         runCommand,
+        resolveChildEnv,
         readImage,
         canReadImages: () => attachments() !== undefined,
         log: {

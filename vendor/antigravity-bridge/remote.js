@@ -1,5 +1,3 @@
-
-
 /**
  * Typert Remote service `antigravityAcp`: provider status, quota, warmup, live
  * configuration, and account administration for the Web client's settings card
@@ -7,7 +5,7 @@
  * @module dsh-llm-antigravity-acp/remote
  */
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
-import { SYSTEM_ACCOUNT_LABEL } from "./accounts.js";
+import { normalizeProxyUrl, SYSTEM_ACCOUNT_LABEL } from "./accounts.js";
 import { asDegradeAction, asEffort, asEngineMode } from "./config.js";
 /** Package name used for Typert descriptor identities. */
 export const PACKAGE_NAME = 'dsh-llm-antigravity-acp';
@@ -200,6 +198,30 @@ export function parseConfigureRequest(value) {
         if (mode === undefined)
             throw new TypeError('Invalid antigravity engineMode');
         out.engineMode = mode;
+    }
+    if (record.proxy !== undefined) {
+        if (typeof record.proxy !== 'string' || record.proxy.length > 512)
+            throw new TypeError('Invalid antigravity proxy');
+        out.proxy = normalizeProxyUrl(record.proxy);
+    }
+    if (record.disableHttp2 !== undefined) {
+        if (typeof record.disableHttp2 !== 'boolean')
+            throw new TypeError('Invalid antigravity disableHttp2');
+        out.disableHttp2 = record.disableHttp2;
+    }
+    if (record.streamIdleTimeoutSec !== undefined) {
+        const v = record.streamIdleTimeoutSec;
+        if (typeof v !== 'number' || !Number.isInteger(v) || (v !== 0 && (v < 15 || v > 600))) {
+            throw new TypeError('Invalid antigravity streamIdleTimeoutSec (use 0 to disable, or 15..600)');
+        }
+        out.streamIdleTimeoutSec = v;
+    }
+    if (record.streamMidTimeoutSec !== undefined) {
+        const v = record.streamMidTimeoutSec;
+        if (typeof v !== 'number' || !Number.isInteger(v) || (v !== 0 && (v < 20 || v > 600))) {
+            throw new TypeError('Invalid antigravity streamMidTimeoutSec (use 0 to disable, or 20..600)');
+        }
+        out.streamMidTimeoutSec = v;
     }
     if (record.hiddenModels !== undefined)
         out.hiddenModels = parseVisibleModels(record.hiddenModels, 'Invalid antigravity configure request.hiddenModels');

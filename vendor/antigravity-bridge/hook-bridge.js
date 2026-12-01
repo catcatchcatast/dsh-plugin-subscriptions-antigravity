@@ -16,6 +16,8 @@ export const HYBRID_HOOK_MATCHER = 'run_command|write_file|edit_file|write_to_fi
 export const HYBRID_SHADOW_DIR = 'hook-shadow';
 /** Loopback endpoint config read by `pretool-hook.mjs`. */
 export const HYBRID_BRIDGE_CONFIG_FILE = 'hook-bridge.json';
+/** Zero-byte sentinel file gating `PostInvocation` so normal steps never spawn Node. */
+export const HYBRID_INJECT_FLAG_FILE = 'hook-inject.flag';
 /** Max real-file size snapshotted into the shadow mirror before a DSH edit (4 MiB). */
 const MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024;
 function sanitizeSegment(raw, fallback) {
@@ -112,6 +114,38 @@ function readJsonObject(filePath) {
         return {};
     }
 }
+/** Path of the zero-byte sentinel file gating `PostInvocation` hook invocations. */
+export function hookInjectFlagPath(geminiDir) {
+    return join(geminiDir, 'config', HYBRID_INJECT_FLAG_FILE);
+}
+/**
+ * Wrap `hookCommand` in a shell-native file existence check so `PostInvocation`
+ * returns `{}` in ~10ms without spawning Node whenever no steering message is queued.
+ */
+export function resolveGatedHookCommand(flagPath, hookCommand, platform = process.platform) {
+    if (platform === 'win32') {
+        return `if exist "${flagPath}" (${hookCommand}) else (echo {})`;
+    }
+    const escaped = flagPath.replace(/'/g, `'\\''`);
+    return `[ -f '${escaped}' ] && ${hookCommand} || printf '{}'`;
+}
+/** Create or remove `<geminiDir>/config/hook-inject.flag` to arm or disarm `PostInvocation`. */
+export function syncHookInjectFlag(geminiDir, active) {
+    const flagPath = hookInjectFlagPath(geminiDir);
+    if (active) {
+        if (existsSync(flagPath))
+            return;
+        mkdirSync(dirname(flagPath), { recursive: true });
+        writeFileSync(flagPath, '1', 'utf8');
+        return;
+    }
+    if (existsSync(flagPath)) {
+        try {
+            rmSync(flagPath, { force: true });
+        }
+        catch { /* best-effort */ }
+    }
+}
 /**
  * Install or refresh the plugin-owned `dsh-write-run-bridge` hook in
  * `<geminiDir>/config/hooks.json` and write `<geminiDir>/config/hook-bridge.json`.
@@ -125,6 +159,8 @@ export function prepareHybridHooks(geminiDir, input) {
     if (!existsSync(bridgeConfigPath) || readFileSync(bridgeConfigPath, 'utf8') !== nextBridge) {
         writeFileSync(bridgeConfigPath, nextBridge, 'utf8');
     }
+    const hookCmd = resolveHookCommand(input.hookScriptPath);
+    const flagPath = hookInjectFlagPath(geminiDir);
     const hooksPath = join(configDir, 'hooks.json');
     const existing = readJsonObject(hooksPath);
     const updated = {
@@ -136,10 +172,17 @@ export function prepareHybridHooks(geminiDir, input) {
                     hooks: [
                         {
                             type: 'command',
-                            command: resolveHookCommand(input.hookScriptPath),
+                            command: hookCmd,
                             timeout: input.timeoutSeconds ?? 600,
                         },
                     ],
+                },
+            ],
+            PostInvocation: [
+                {
+                    type: 'command',
+                    command: resolveGatedHookCommand(flagPath, hookCmd),
+                    timeout: 30,
                 },
             ],
         },
@@ -150,8 +193,8 @@ export function prepareHybridHooks(geminiDir, input) {
     }
 }
 /**
- * Remove only the plugin-owned `dsh-write-run-bridge` hook entry and
- * `hook-bridge.json` when running in `bridge` or `native` mode.
+ * Remove only the plugin-owned `dsh-write-run-bridge` hook entry,
+ * `hook-bridge.json`, and `hook-inject.flag` when running in `bridge` or `native` mode.
  */
 export function cleanupHybridHooks(geminiDir) {
     const configDir = join(geminiDir, 'config');
@@ -162,6 +205,7 @@ export function cleanupHybridHooks(geminiDir) {
         }
         catch { /* best-effort */ }
     }
+    syncHookInjectFlag(geminiDir, false);
     const hooksPath = join(configDir, 'hooks.json');
     if (!existsSync(hooksPath))
         return;

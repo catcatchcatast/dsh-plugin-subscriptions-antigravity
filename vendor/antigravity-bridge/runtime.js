@@ -17,10 +17,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { LlmError, ProviderRequestId } from '@deepseek-ai/dsh-llm';
 import { AcpProcess } from "./acp-process.js";
 import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, isOwnMessage, MAIN_PURPOSE, mountBridge, pendingInput, permissionState, planPrompt, } from "./acp-session.js";
-import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, pluginHome, proxyUrlFromEnv, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from "./accounts.js";
+import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, envWithProxy, familyForModel, normalizeProxyUrl, pluginHome, proxyUrlFromEnv, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from "./accounts.js";
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./catalog.js";
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS, isNativeFamily } from "./config.js";
-import { bridgeResultText, buildHookOverwriteDecision, cleanupHybridHooks, cleanupSessionShadow, HYBRID_SHADOW_DIR, needsPriorObservationError, prepareHybridHooks, snapshotPreEditFile, translateHookCall, } from "./hook-bridge.js";
+import { bridgeResultText, buildHookOverwriteDecision, cleanupHybridHooks, cleanupSessionShadow, HYBRID_SHADOW_DIR, needsPriorObservationError, prepareHybridHooks, snapshotPreEditFile, syncHookInjectFlag, translateHookCall, } from "./hook-bridge.js";
 import { AcpTurn, idleError, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBridgeToolsMissingFailure, isReanswerFailure, pumpStep, relayNotice, reportsUpstream429, upstreamRequestId } from "./conversation.js";
 import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE_TEXT_BYTES, bridgeSystemIdentity, inputPrompt, prepareNativeRequest, splitReplay, renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, } from "./history.js";
 import { labeled } from "./labels.js";
@@ -32,6 +32,7 @@ import { RouteHealth } from "./route-health.js";
 import { binaryDigest, pluginBuildDigest } from "./run-fingerprint.js";
 import { SessionStore } from "./session-store.js";
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from "./slots.js";
+import { AiStreamProxy, canWrapUpstreamProxy } from "./stream-proxy.js";
 import { answerPermission as decidePermission, boundBridgeContent, bridgeTextBudgetBytes, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, sanitizeMcpToolArguments, stripAgentToolPrefix, toBridgeTools, validateRequiredToolArguments, } from "./tool-bridge.js";
 import { hasGenMetadata, hasMissingBridgeToolDeclaration, hasUnknownBridgeToolStep, isGemini4Flagship, peekMaxGenMetadataIdx, peekMaxModelStepIdx, peekMaxStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, workerMissedExperiments, } from "./usage-db.js";
 import { delay, digest, KeyedMutex } from "./util.js";
@@ -121,8 +122,9 @@ export class AntigravityRuntime {
         this.host = host;
         const layouts = this.resolveLayouts(host.config);
         this.pool = new AccountPool(layouts);
+        const envDefaults = this.slotEnvDefaults();
         for (const layout of layouts) {
-            this.slots.set(layout.id, newSlot(layout));
+            this.slots.set(layout.id, newSlot(layout, envDefaults));
         }
         // The plugin's own data (session index, catalog cache) lives in the primary
         // account's directory when there is one. A provider with no account at all
@@ -138,6 +140,7 @@ export class AntigravityRuntime {
             authorize: (tenantKey, bearerToken) => this.authorizeTenant(tenantKey, bearerToken),
             authorizeHook: bearerToken => this.authorizeHook(bearerToken),
             handleHook: request => this.handleHook(request),
+            handlePostInvocation: request => this.handlePostInvocation(request),
         }, { keepAliveMs: host.config.keepAliveMs, log: message => host.log.info(message) });
         this.quota = new QuotaReader(() => resolveAgyBinary(this.host.config.command), host.runCommand, host.config.quotaTtlMs);
         this.sweeper = setInterval(() => this.sweep(), 60_000);
@@ -275,6 +278,40 @@ export class AntigravityRuntime {
             ?? asEngineMode(current(this.host.config.engineMode))
             ?? 'hybrid';
     }
+    /** Provider-level default proxy URL applied to accounts that set no proxy of their own. */
+    proxy() {
+        const raw = this.overrides.proxy ?? current(this.host.config.proxy);
+        if (typeof raw !== 'string' || raw.trim().length === 0)
+            return '';
+        try {
+            return normalizeProxyUrl(raw);
+        }
+        catch {
+            return '';
+        }
+    }
+    /** Whether `GODEBUG=http2client=0` is injected into `agy` child processes. Defaults to `false`. */
+    disableHttp2() {
+        const raw = this.overrides.disableHttp2 ?? current(this.host.config.disableHttp2);
+        return typeof raw === 'boolean' ? raw : false;
+    }
+    /** Built-in zero-MITM L4 pre-first-byte silent timeout in seconds (`0` disables; default `90`). */
+    streamIdleTimeoutSec() {
+        const raw = this.overrides.streamIdleTimeoutSec ?? current(this.host.config.streamIdleTimeoutSec);
+        if (typeof raw === 'number' && Number.isInteger(raw) && (raw === 0 || (raw >= 15 && raw <= 600)))
+            return raw;
+        return 90;
+    }
+    /** Optional L4 post-first-byte/idle recycle timeout in seconds (`0` disables; default `0`). */
+    streamMidTimeoutSec() {
+        const raw = this.overrides.streamMidTimeoutSec ?? current(this.host.config.streamMidTimeoutSec);
+        if (typeof raw === 'number' && Number.isInteger(raw) && (raw === 0 || (raw >= 20 && raw <= 600)))
+            return raw;
+        return 0;
+    }
+    slotEnvDefaults() {
+        return { proxy: this.proxy(), disableHttp2: this.disableHttp2() };
+    }
     providerHidden() {
         return accountVisibleModels(this.overrides.hiddenModels ?? current(this.host.config.hiddenModels));
     }
@@ -330,11 +367,14 @@ export class AntigravityRuntime {
             // remarks are what gets stored, and the machine entry keeps `system`.
             accounts = buildLayouts({ home: this.host.config.home, accounts: declared }).map((layout, index) => accountProfileOf(layout, layout.system ? declared[index]?.displayName : undefined));
         }
+        if (next.proxy !== undefined)
+            next.proxy = normalizeProxyUrl(next.proxy);
         this.overrides = { ...this.overrides, ...next, ...accounts !== undefined ? { accounts } : {} };
         const nextEngineMode = this.engineMode();
         if (prevEngineMode !== nextEngineMode)
             this.applyEngineModeChange(nextEngineMode);
-        if (next.accounts !== undefined)
+        if (next.accounts !== undefined || next.proxy !== undefined || next.disableHttp2 !== undefined
+            || next.streamIdleTimeoutSec !== undefined || next.streamMidTimeoutSec !== undefined)
             this.applyAccounts();
         if (next.visibleModels !== undefined || next.hiddenModels !== undefined) {
             this.catalog.applyVisibility(this.providerVisible(), this.providerHidden());
@@ -357,6 +397,7 @@ export class AntigravityRuntime {
     }
     stopSlotProcess(slot, reason) {
         const proc = slot.process;
+        const streamProxy = slot.streamProxy;
         for (const conv of this.conversations.values()) {
             if (conv.accountId === slot.layout.id || (proc !== undefined && conv.process === proc)) {
                 this.dropTurn(conv, reason);
@@ -365,11 +406,14 @@ export class AntigravityRuntime {
         }
         slot.process = undefined;
         slot.starting = undefined;
+        slot.streamProxy = undefined;
+        slot.streamProxyKey = undefined;
         slot.engineMode = undefined;
         slot.frontCwd = undefined;
         slot.state = 'idle';
         slot.error = undefined;
         proc?.stop();
+        void streamProxy?.stop();
     }
     applyAccounts() {
         const layouts = this.resolveLayouts(this.host.config);
@@ -385,15 +429,22 @@ export class AntigravityRuntime {
                 conv.accountId = undefined;
             }
             slot.process?.stop();
+            void slot.streamProxy?.stop();
             this.slots.delete(id);
         }
+        const envDefaults = this.slotEnvDefaults();
+        const idleSec = this.streamIdleTimeoutSec();
+        const midSec = this.streamMidTimeoutSec();
         for (const layout of layouts) {
             const slot = this.slots.get(layout.id);
             if (slot === undefined) {
-                this.slots.set(layout.id, newSlot(layout));
+                this.slots.set(layout.id, newSlot(layout, envDefaults));
                 continue;
             }
-            if (rebaseSlot(slot, layout) && slot.process !== undefined) {
+            const envChanged = rebaseSlot(slot, layout, envDefaults);
+            const expectedProxyKey = `${idleSec}|${midSec}|${proxyUrlFromEnv(slot.env)}`;
+            const streamProxyChanged = slot.streamProxyKey !== undefined && slot.streamProxyKey !== expectedProxyKey;
+            if ((envChanged || streamProxyChanged) && slot.process !== undefined) {
                 this.stopSlotProcess(slot, 'Account environment changed; restarting ACP front.');
             }
         }
@@ -510,6 +561,10 @@ export class AntigravityRuntime {
             longDecodeContinuations: this.longDecodeContinuations(),
             degradeAction: this.degradeAction(),
             engineMode: this.engineMode(),
+            proxy: this.proxy(),
+            disableHttp2: this.disableHttp2(),
+            streamIdleTimeoutSec: this.streamIdleTimeoutSec(),
+            streamMidTimeoutSec: this.streamMidTimeoutSec(),
             models: this.catalog.list().map(m => ({ ...m })),
             availableModels: this.catalog.availableModels().map(m => ({ ...m })),
             visibleModels: this.providerVisible(),
@@ -852,13 +907,21 @@ export class AntigravityRuntime {
         }
         this.conversations.clear();
         this.tenants.clear();
+        const proxyStops = [];
         for (const slot of this.slots.values()) {
+            syncHookInjectFlag(slot.layout.geminiDir, false);
             slot.process?.stop();
             slot.process = undefined;
+            if (slot.streamProxy !== undefined) {
+                proxyStops.push(slot.streamProxy.stop());
+                slot.streamProxy = undefined;
+            }
+            slot.streamProxyKey = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
             slot.state = 'idle';
         }
+        await Promise.allSettled(proxyStops);
         await this.bridge.close();
     }
     noteUsage(slot, usage) {
@@ -1509,6 +1572,7 @@ export class AntigravityRuntime {
             activeToolSchemas: new Map(),
             hookDshSchemas: new Map(),
             hookSeq: 0,
+            pendingHookInjections: [],
             reportedToolCalls: new Map(),
             opening: false,
             usageSource: undefined,
@@ -1563,11 +1627,48 @@ export class AntigravityRuntime {
                 '--override_user_agent_name', 'antigravity',
                 '--log-file', preflight.logFile,
             ];
+            const idleSec = this.streamIdleTimeoutSec();
+            const midSec = this.streamMidTimeoutSec();
+            let spawnEnv = { ...(this.host.resolveChildEnv?.(slot.env) ?? slot.env) };
+            const upstreamProxy = proxyUrlFromEnv(spawnEnv);
+            if (slot.streamProxy !== undefined) {
+                await slot.streamProxy.stop();
+                slot.streamProxy = undefined;
+            }
+            // Rebase only for bridge configuration changes; subscription policy is fixed per running child.
+            slot.streamProxyKey = `${idleSec}|${midSec}|${proxyUrlFromEnv(slot.env)}`;
+            if ((idleSec > 0 || midSec > 0) && canWrapUpstreamProxy(upstreamProxy)) {
+                const proxy = new AiStreamProxy({
+                    host: '127.0.0.1',
+                    port: 0,
+                    idleTimeoutSec: idleSec,
+                    midStreamTimeoutSec: midSec,
+                    upstreamProxyUrl: upstreamProxy,
+                    onLog: (level, message) => level === 'WARN' ? this.host.log.warn(message) : this.host.log.info(message),
+                });
+                try {
+                    const bound = await proxy.start();
+                    slot.streamProxy = proxy;
+                    const rawStringEnv = {};
+                    for (const [k, v] of Object.entries(spawnEnv)) {
+                        if (typeof v === 'string')
+                            rawStringEnv[k] = v;
+                    }
+                    const wrappedEnv = envWithProxy(rawStringEnv, bound.url);
+                    const bypass = [...new Set([wrappedEnv.NO_PROXY, spawnEnv.NO_PROXY, spawnEnv.no_proxy]
+                        .flatMap(value => (value ?? '').split(',').map(entry => entry.trim()).filter(Boolean)))].join(',');
+                    spawnEnv = { ...spawnEnv, ...wrappedEnv, NO_PROXY: bypass, no_proxy: bypass };
+                }
+                catch (proxyError) {
+                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] stream-proxy failed to start; retaining the original child proxy environment: ${proxyError instanceof Error ? proxyError.message : String(proxyError)}`);
+                    void proxy.stop();
+                }
+            }
             const proc = new AcpProcess({
                 argv,
                 cwd: frontCwd,
                 spawn: this.host.spawnAcp,
-                env: slot.env,
+                env: spawnEnv,
                 clientName: ACP_CLIENT_NAME,
                 clientVersion: acpClientVersion(preflight.version),
                 log: message => this.host.log.warn(message),
@@ -1582,6 +1683,11 @@ export class AntigravityRuntime {
             return proc;
         }
         catch (error) {
+            if (slot.streamProxy !== undefined) {
+                void slot.streamProxy.stop();
+                slot.streamProxy = undefined;
+            }
+            slot.streamProxyKey = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
             slot.state = 'error';
@@ -1837,6 +1943,129 @@ export class AntigravityRuntime {
             seq: conv.hookSeq,
         });
     }
+    /** Sync `<geminiDir>/config/hook-inject.flag` to whether any conversation on `accountId` has queued injections. */
+    syncSlotHookInjectFlag(accountId) {
+        if (accountId === undefined)
+            return;
+        const slot = this.slots.get(accountId);
+        if (slot === undefined)
+            return;
+        let active = false;
+        for (const conv of this.conversations.values()) {
+            if (conv.accountId === accountId && conv.pendingHookInjections.length > 0) {
+                active = true;
+                break;
+            }
+        }
+        syncHookInjectFlag(slot.layout.geminiDir, active);
+    }
+    /** Clear queued `PostInvocation` injections for one conversation and disarm its slot sentinel when empty. */
+    clearPendingHookInjections(conv) {
+        if (conv.pendingHookInjections.length === 0)
+            return;
+        conv.pendingHookInjections.length = 0;
+        this.syncSlotHookInjectFlag(conv.accountId);
+    }
+    /**
+     * Convert mid-turn `extras` + `toolDelta` on a `viaHook` step into native
+     * `PostInvocation` `injectSteps` (text fast-path) or preserve full multimodal
+     * blocks when an image attachment is present.
+     */
+    async buildPendingHookInjection(extras, toolDelta) {
+        const steps = [];
+        const blocks = [];
+        let hasImage = false;
+        if (toolDelta.length > 0) {
+            steps.push({ systemMessage: { systemMessage: toolDelta } });
+            blocks.push(bridgeContextBlock(toolDelta));
+        }
+        const sourceMessageIds = [];
+        for (const message of extras) {
+            if (message.id !== undefined)
+                sourceMessageIds.push(message.id);
+            if (message.content.length === 0)
+                continue;
+            const rendered = await inputPrompt([message], this.host.readImage);
+            if (blocks.length > 0 && rendered.length > 0)
+                blocks.push({ type: 'text', text: '\n\n' });
+            blocks.push(...rendered);
+            if (rendered.some(b => b.type === 'image')) {
+                hasImage = true;
+                continue;
+            }
+            const text = rendered
+                .filter((b) => b.type === 'text')
+                .map(b => b.text)
+                .join('')
+                .trim();
+            if (text.length === 0)
+                continue;
+            const sourceKind = message.source?.kind;
+            const isSystemContext = message.role === 'system' || message.role === 'developer'
+                || (message.role === 'user' && sourceKind !== undefined
+                    && (['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context'].includes(sourceKind) || sourceKind.startsWith('plugin:')));
+            if (isSystemContext) {
+                steps.push({ systemMessage: { systemMessage: text } });
+            }
+            else {
+                steps.push({ userMessage: text });
+            }
+        }
+        if (!hasImage && steps.length === 0)
+            return undefined;
+        return { steps, blocks, hasImage, sourceMessageIds };
+    }
+    /**
+     * Handle one gated `PostInvocation` hook call in `hybrid` mode: drain this
+     * conversation's queued mid-turn steering/context payloads into `injectSteps`
+     * (zero extra LLM calls), or terminate cleanly into a native multimodal
+     * `session/prompt` handoff when an inserted message carries an image.
+     */
+    handlePostInvocation(request) {
+        const conv = this.findHybridConversation(request.conversationId);
+        if (conv === undefined || conv.pendingHookInjections.length === 0) {
+            return {};
+        }
+        const queued = conv.pendingHookInjections.splice(0, conv.pendingHookInjections.length);
+        this.syncSlotHookInjectFlag(conv.accountId);
+        const hasImage = queued.some(entry => entry.hasImage);
+        if (hasImage && conv.turn !== undefined && !conv.turn.finished) {
+            const combined = [];
+            for (const entry of queued) {
+                if (entry.blocks.length === 0)
+                    continue;
+                if (combined.length > 0)
+                    combined.push({ type: 'text', text: '\n\n' });
+                combined.push(...entry.blocks);
+            }
+            if (combined.length > 0) {
+                conv.turn.pendingMultimodalHandoff = combined;
+                return { terminationBehavior: 'terminate' };
+            }
+        }
+        const injectSteps = [];
+        for (const entry of queued) {
+            injectSteps.push(...entry.steps);
+        }
+        return injectSteps.length > 0 ? { injectSteps } : {};
+    }
+    /**
+     * Hold `knownIds` strictly before any still-unconsumed `pendingHookInjections`
+     * message so an undelivered mid-turn steer is never marked delivered.
+     */
+    effectiveKnownIds(conv, nextKnownIds) {
+        if (conv.pendingHookInjections.length === 0)
+            return nextKnownIds;
+        const unconsumed = new Set();
+        for (const entry of conv.pendingHookInjections) {
+            for (const id of entry.sourceMessageIds)
+                unconsumed.add(id);
+        }
+        if (unconsumed.size === 0)
+            return nextKnownIds;
+        const cut = nextKnownIds.findIndex(id => unconsumed.has(id));
+        return cut >= 0 ? nextKnownIds.slice(0, cut) : nextKnownIds;
+    }
     /** Constant-time check of one tenant's current bearer credential. */
     authorizeTenant(tenantKey, bearerToken) {
         if (tenantKey === undefined || bearerToken === undefined)
@@ -1898,6 +2127,7 @@ export class AntigravityRuntime {
         conv.activeToolSchemas.clear();
         conv.hookDshSchemas.clear();
         conv.hookSeq = 0;
+        this.clearPendingHookInjections(conv);
         conv.knownTools.clear();
         conv.reportedToolCalls.clear();
         this.resetUsageReading(conv);
@@ -1965,6 +2195,23 @@ export class AntigravityRuntime {
         const p = proc.prompt(sessionId, blocks).then(async (result) => {
             if (conv.turn !== turn || conv.promptGen !== generation)
                 return;
+            if (!turn.modelSignal?.aborted && turn.pendingMultimodalHandoff !== undefined) {
+                const nextBlocks = turn.pendingMultimodalHandoff;
+                turn.pendingMultimodalHandoff = undefined;
+                let input = nextBlocks;
+                try {
+                    input = await this.handoff(conv, proc, nextBlocks, false, turn.idleRecovery, turn.modelSignal);
+                }
+                catch (error) {
+                    turn.events.push({ kind: 'error', error: mapError(error) });
+                    return;
+                }
+                if (turn.modelSignal?.aborted || conv.promptGen !== generation || conv.sessionId !== sessionId)
+                    return;
+                conv.turn = turn;
+                this.startPrompt(conv, proc, input, true, turn.modelSignal);
+                return;
+            }
             if (!turn.modelSignal?.aborted && turn.resumeAfterIdleCancel(result)) {
                 let input = blocks;
                 if (turn.retryInput !== blocks) {
@@ -2265,7 +2512,8 @@ export class AntigravityRuntime {
             if (failureCode(error) === 'MODEL_IDLE') {
                 conv.reportedToolCalls.clear();
                 conv.turn = undefined;
-                conv.knownIds = ctx.nextKnownIds;
+                conv.knownIds = this.effectiveKnownIds(conv, ctx.nextKnownIds);
+                this.clearPendingHookInjections(conv);
                 this.persistConversation(conv);
                 throw error;
             }
@@ -2277,19 +2525,22 @@ export class AntigravityRuntime {
                 conv.reportedToolCalls.clear();
                 conv.turn = undefined;
                 if (failureCode(error) === 'DEGRADED_ROUTE')
-                    conv.knownIds = ctx.nextKnownIds;
+                    conv.knownIds = this.effectiveKnownIds(conv, ctx.nextKnownIds);
+                this.clearPendingHookInjections(conv);
                 await Promise.race([conv.promptSettled, delay(3_000)]);
                 throw error;
             }
             if (isBridgeToolsMissingFailure(error)) {
                 conv.reportedToolCalls.clear();
                 conv.turn = undefined;
+                this.clearPendingHookInjections(conv);
                 const keepPersisted = conv.dshSessionId !== undefined && this.sessions.get(conv.dshSessionId) !== undefined;
                 await this.resetSession(conv, keepPersisted, true);
                 throw error;
             }
             conv.reportedToolCalls.clear();
             conv.turn = undefined;
+            this.clearPendingHookInjections(conv);
             conv.dirty = true;
             this.sessions.forget(conv.dshSessionId);
             throw mapError(error);
@@ -2299,11 +2550,12 @@ export class AntigravityRuntime {
                 turn.stopWatching();
         }
         if (finishKind === 'tool-calls') {
-            conv.knownIds = ctx.nextKnownIds;
+            conv.knownIds = this.effectiveKnownIds(conv, ctx.nextKnownIds);
             return;
         }
         if (finishKind === 'aborted') {
             await turnSettled(turn, 5_000);
+            this.clearPendingHookInjections(conv);
             conv.dirty = true;
             this.sessions.forget(conv.dshSessionId);
         }
@@ -2311,12 +2563,14 @@ export class AntigravityRuntime {
             const keepPersisted = conv.dshSessionId !== undefined && this.sessions.get(conv.dshSessionId) !== undefined;
             conv.reportedToolCalls.clear();
             conv.turn = undefined;
+            this.clearPendingHookInjections(conv);
             await this.resetSession(conv, keepPersisted, true);
             return;
         }
         else {
             this.mcpRecoveries.delete(conv.key);
-            conv.knownIds = ctx.nextKnownIds;
+            conv.knownIds = this.effectiveKnownIds(conv, ctx.nextKnownIds);
+            this.clearPendingHookInjections(conv);
             conv.reanswer.rounds += 1;
             conv.health.finalizeTurnHealth(options.model);
             this.persistConversation(conv);
@@ -2375,9 +2629,10 @@ export class AntigravityRuntime {
         const ended = turn.finished || !this.isTurnLive(turn);
         const continuation = [];
         for (const [index, { call, message, extras }] of groups.entries()) {
+            const groupToolDelta = index === groups.length - 1 ? toolDelta : '';
             const tail = [];
-            if (index === groups.length - 1 && toolDelta)
-                tail.push(bridgeContextBlock('\n\n' + toolDelta));
+            if (groupToolDelta)
+                tail.push(bridgeContextBlock('\n\n' + groupToolDelta));
             if (extras.length > 0)
                 tail.push({ type: 'text', text: '\n\n' }, ...await inputPrompt(extras, this.host.readImage));
             if (ended) {
@@ -2397,7 +2652,20 @@ export class AntigravityRuntime {
                     continuation.push(block.type === 'text' ? bridgeContextBlock(block.text) : block);
                 }
                 continuation.push({ type: 'text', text: '\n</tool_result>' }, ...tail);
-                result.content.push(...tail);
+                if (call.viaHook === true) {
+                    // `PreToolUse` overwrite for write/edit discards `result.content`, and run_command replays it as stdout.
+                    // Queue mid-turn steering/context for gated `PostInvocation` injection BEFORE waking `handleHook`.
+                    if (extras.length > 0 || groupToolDelta.length > 0) {
+                        const pending = await this.buildPendingHookInjection(extras, groupToolDelta);
+                        if (pending !== undefined) {
+                            conv.pendingHookInjections.push(pending);
+                            this.syncSlotHookInjectFlag(conv.accountId);
+                        }
+                    }
+                }
+                else {
+                    result.content.push(...tail);
+                }
                 call.result.resolve(result);
             }
         }
@@ -2487,6 +2755,7 @@ export class AntigravityRuntime {
             conv.process?.cancel(conv.sessionId);
         turn.abandon(reason);
         conv.turn = undefined;
+        this.clearPendingHookInjections(conv);
         conv.dirty = true;
         conv.reportedToolCalls.clear();
         this.sessions.forget(conv.dshSessionId);

@@ -82,6 +82,10 @@ export const Config = z.object({
     quotaTtlMs: z.number().step(1).min(5_000).default(120_000),
     degradeAction: maybeVolatile(z.union(DEGRADE_ACTIONS).default('truncation')),
     engineMode: maybeVolatile(z.union(ENGINE_MODES).default('hybrid')),
+    proxy: maybeVolatile(z.string().default('')),
+    disableHttp2: maybeVolatile(z.boolean().default(false)),
+    streamIdleTimeoutSec: maybeVolatile(z.number().step(1).min(0).max(600).default(90)),
+    streamMidTimeoutSec: maybeVolatile(z.number().step(1).min(0).max(600).default(0)),
     // The published schemastery declarations type `.volatile()` fields as plain values.
 });
 /**

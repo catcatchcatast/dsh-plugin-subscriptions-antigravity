@@ -1,3 +1,4 @@
+// 变更追溯：CHANGELOG.md#0914-local20
 // 变更追溯：CHG-20261124-113809-agy-shell-c58464c9；记录：.codex/doc/change-history/CHG-20261124-113809-agy-shell-c58464c9.md
 // 变更追溯：CHG-20261124-upstream-0914-b8023110；记录：.codex/doc/change-history/CHG-20261124-upstream-0914-b8023110.md
 // 变更追溯：Codex无损HTTP压缩；记录：.codex/doc/change-history/CHG-20261103-transport-zstd-b8023110.md
@@ -135,6 +136,7 @@ import { createXSearchTool } from './tools/x-search.js'
 import { createImageGenerateTool } from './tools/image-generate.js'
 import { createVideoGenerateTool, videosDirectory } from './tools/video-generate.js'
 import { ensureConnectAttemptTimeout, proxiedFetch, proxyGetConfig, proxySetConfig, proxyTestConnection, restoreConnectAttemptTimeout } from './http.js'
+export { agySubscriptionProxy, prepareAgySubscriptionProxy } from './http.js'
 import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences } from './provider-settings.js'
 import { ModelSpeeds } from './model-speeds.js'
 

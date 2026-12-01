@@ -227,6 +227,8 @@ export class AcpTurn {
         completed: [],
     };
     retryInput = [];
+    /** Multimodal mid-turn steering blocks handed off after `PostInvocation` terminates the hook step. */
+    pendingMultimodalHandoff;
     modelSignal;
     watchModel(onIdle) {
         this.onModelIdle = onIdle;

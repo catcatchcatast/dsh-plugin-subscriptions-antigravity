@@ -249,12 +249,49 @@ export class McpBridge {
             writeJson(res, 400, { decision: 'deny', reason: 'Expected JSON object payload for DSH hook bridge.' });
             return;
         }
+        const conversationId = typeof parsed.conversationId === 'string' && parsed.conversationId.length > 0 ? parsed.conversationId : undefined;
+        const cwd = typeof parsed.cwd === 'string' && parsed.cwd.length > 0 ? parsed.cwd : undefined;
+        const hookEventName = typeof parsed.hookEventName === 'string' ? parsed.hookEventName : undefined;
+        if (hookEventName === 'PostInvocation') {
+            if (this.router.handlePostInvocation === undefined) {
+                writeJson(res, 200, {});
+                return;
+            }
+            const controller = new AbortController();
+            let settled = false;
+            const onClose = () => {
+                this.openResponses.delete(res);
+                if (!settled)
+                    controller.abort(new Error('PostInvocation hook client disconnected'));
+            };
+            this.openResponses.add(res);
+            res.on('close', onClose);
+            let response;
+            try {
+                response = await this.router.handlePostInvocation({
+                    conversationId,
+                    cwd,
+                    invocationNum: typeof parsed.invocationNum === 'number' ? parsed.invocationNum : undefined,
+                    signal: controller.signal,
+                });
+            }
+            catch {
+                response = {};
+            }
+            finally {
+                settled = true;
+            }
+            if (!res.writableEnded && !res.destroyed) {
+                writeJson(res, 200, response);
+            }
+            this.openResponses.delete(res);
+            res.off('close', onClose);
+            return;
+        }
         const toolCall = isRecord(parsed.toolCall) ? parsed.toolCall : {};
         const toolName = typeof toolCall.name === 'string' ? toolCall.name : '';
         const toolCallId = typeof toolCall.id === 'string' ? toolCall.id : undefined;
         const args = isRecord(toolCall.args) ? toolCall.args : {};
-        const conversationId = typeof parsed.conversationId === 'string' && parsed.conversationId.length > 0 ? parsed.conversationId : undefined;
-        const cwd = typeof parsed.cwd === 'string' && parsed.cwd.length > 0 ? parsed.cwd : undefined;
         this.openResponses.add(res);
         const controller = new AbortController();
         let settled = false;

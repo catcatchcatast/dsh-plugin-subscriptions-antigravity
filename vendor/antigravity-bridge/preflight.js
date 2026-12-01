@@ -27,9 +27,46 @@ export const LOCKED_CONTEXT_WINDOW = 256_000;
 export const UNLOCKED_CONTEXT_WINDOW = 1_048_576;
 /** GPT-OSS 120B keeps its own 128K-class window and is not covered by the unlock. */
 export const GPT_OSS_CONTEXT_WINDOW = 131_072;
-/** Clear ambient auth overrides only for the spawned process. */
-export function agyChildEnv(base) {
-    return { ...base, GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined, AGY_ADC_AUTH: undefined, DSH_AGY_LOCAL_KEY: undefined };
+/**
+ * Append a `GODEBUG` key=value token unless that key is already explicitly set.
+ * @param existing - current `GODEBUG` string, if any.
+ * @param token - token such as `http2client=0`.
+ * @returns merged `GODEBUG` string.
+ */
+export function mergeGoDebug(existing, token) {
+    const eq = token.indexOf('=');
+    const key = eq >= 0 ? token.slice(0, eq).toLowerCase() : token.toLowerCase();
+    const parts = [];
+    let present = false;
+    for (const raw of (existing ?? '').split(',')) {
+        const part = raw.trim();
+        if (part.length === 0)
+            continue;
+        const partEq = part.indexOf('=');
+        const partKey = (partEq >= 0 ? part.slice(0, partEq) : part).toLowerCase();
+        if (partKey === key)
+            present = true;
+        parts.push(part);
+    }
+    if (!present)
+        parts.push(token);
+    return parts.join(',');
+}
+/** Clear ambient auth overrides and apply configured transport flags only for the spawned process. */
+export function agyChildEnv(base, options = {}) {
+    const disableHttp2 = options.disableHttp2 === true;
+    const out = {
+        ...base,
+        GEMINI_API_KEY: undefined,
+        GOOGLE_API_KEY: undefined,
+        AGY_ADC_AUTH: undefined,
+        DSH_AGY_LOCAL_KEY: undefined,
+    };
+    if (disableHttp2) {
+        const existing = base.GODEBUG ?? (options.hostEnv ?? process.env).GODEBUG;
+        out.GODEBUG = mergeGoDebug(existing, 'http2client=0');
+    }
+    return out;
 }
 function splitPathDirs(env, platform) {
     const raw = env.PATH ?? env.Path ?? '';
