@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -35,10 +35,14 @@ import {
 import { QuotaReader } from '../vendor/antigravity-bridge/quota.js'
 import { AntigravityRuntime } from '../vendor/antigravity-bridge/runtime.js'
 import {
+  conversationsDir,
   detectUsageSource,
   hasCompactionStepAfter,
   peekMaxStepIdx,
   peekUsageCursors,
+  pruneOrphanConversationDbs,
+  removeSessionDbFiles,
+  sessionDbPath,
 } from '../vendor/antigravity-bridge/usage-db.js'
 
 const execFileAsync = promisify(execFile)
@@ -787,4 +791,112 @@ test('P2-2: QuotaReader keeps stale cached snapshot in peekFor and negative-cach
   const errFresh2 = await reader.readFor('acc2', {}, false)
   assert.equal(errFresh2.status, 'error')
   assert.equal(calls, 3, 'second call within 30s must hit negative cache instead of re-spawning agy')
+})
+
+test('DB cleanup: removeSessionDbFiles and pruneOrphanConversationDbs protect indexed, live, WAL-active, and external homes', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-db-prune-'))
+  const externalHome = mkdtempSync(join(tmpdir(), 'agy-db-external-'))
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true })
+    rmSync(externalHome, { recursive: true, force: true })
+  })
+
+  const convDir = conversationsDir(home)
+  mkdirSync(convDir, { recursive: true })
+  const now = Date.now()
+  const oldTime = new Date(now - 2 * 60 * 60_000)
+  const freshTime = new Date(now - 5 * 60_000)
+
+  const touch = (filePath, content, mtime) => {
+    writeFileSync(filePath, content)
+    utimesSync(filePath, mtime, mtime)
+  }
+
+  // 1) removeSessionDbFiles deletes .db + -wal + -shm and rejects path traversal.
+  const ephemDb = sessionDbPath(home, 'ephem-1')
+  touch(ephemDb, 'db-bytes', oldTime)
+  touch(`${ephemDb}-wal`, 'wal-bytes', oldTime)
+  touch(`${ephemDb}-shm`, 'shm-bytes', oldTime)
+  assert.equal(removeSessionDbFiles(home, '../escape'), false)
+  assert.equal(removeSessionDbFiles(home, 'ephem-1'), true)
+  assert.equal(existsSync(ephemDb), false)
+  assert.equal(existsSync(`${ephemDb}-wal`), false)
+  assert.equal(existsSync(`${ephemDb}-shm`), false)
+
+  // 2) Setup files for orphan pruning:
+  // - indexed-old: old but in session-index.json -> MUST KEEP
+  touch(sessionDbPath(home, 'indexed-old'), 'keep-indexed', oldTime)
+  // - live-old: old but active in runtime.conversations -> MUST KEEP
+  touch(sessionDbPath(home, 'live-old'), 'keep-live', oldTime)
+  // - recent-unindexed: unindexed but modified 5m ago -> MUST KEEP
+  touch(sessionDbPath(home, 'recent-unindexed'), 'keep-recent', freshTime)
+  // - wal-active: .db is 2h old, but .db-wal was written 5m ago -> MUST KEEP!
+  touch(sessionDbPath(home, 'wal-active'), 'keep-wal-db', oldTime)
+  touch(`${sessionDbPath(home, 'wal-active')}-wal`, 'fresh-wal', freshTime)
+  // - orphan-old: 2h old, unindexed -> MUST DELETE (with -wal/-shm)
+  touch(sessionDbPath(home, 'orphan-old'), 'x'.repeat(2048), oldTime)
+  touch(`${sessionDbPath(home, 'orphan-old')}-wal`, 'y'.repeat(512), oldTime)
+  touch(`${sessionDbPath(home, 'orphan-old')}-shm`, 'z'.repeat(128), oldTime)
+  // - dangling sidecar without parent .db, 2h old -> MUST DELETE
+  touch(join(convDir, 'dangling.db-wal'), 'w'.repeat(256), oldTime)
+
+  // External account with explicit declared home -> MUST NEVER BE PRUNED!
+  const extGeminiDir = join(externalHome, 'gemini')
+  mkdirSync(conversationsDir(extGeminiDir), { recursive: true })
+  touch(sessionDbPath(extGeminiDir, 'ext-old'), 'external-user-db', oldTime)
+
+  const runtime = makeRuntime(home, {
+    config: {
+      accounts: [
+        { id: 'default', displayName: '', home: '', enabled: true, env: {}, contextWindow: 0, system: true, visibleModels: [], priority: 1, weight: 1 },
+        { id: 'ext', displayName: 'External', home: externalHome, enabled: true, env: {}, contextWindow: 0, system: false, visibleModels: [], priority: 1, weight: 1 },
+      ],
+    },
+  })
+  t.after(() => runtime.dispose())
+
+  // Persist 'indexed-old' into session-index.json and mark 'live-old' in memory.
+  runtime.sessions.save('dsh-1', {
+    acpSessionId: 'indexed-old',
+    accountId: 'default',
+    engineMode: 'hybrid',
+    systemHash: 'h',
+    knownIds: ['u1'],
+    advertisedTools: [],
+    knownTools: [],
+    issuedIds: [],
+  })
+  const liveConv = runtime.createConversation('dsh-live|main', 'main', 'dsh-live')
+  liveConv.sessionId = 'live-old'
+  liveConv.accountId = 'default'
+
+  const pruned = runtime.pruneOrphanSessionDbs(now)
+  assert.equal(pruned.removed, 1)
+  assert.equal(pruned.freedBytes, 2048 + 512 + 128 + 256)
+
+  // Verify every protected file survived and only orphans were removed.
+  assert.equal(existsSync(sessionDbPath(home, 'indexed-old')), true)
+  assert.equal(existsSync(sessionDbPath(home, 'live-old')), true)
+  assert.equal(existsSync(sessionDbPath(home, 'recent-unindexed')), true)
+  assert.equal(existsSync(sessionDbPath(home, 'wal-active')), true)
+  assert.equal(existsSync(`${sessionDbPath(home, 'wal-active')}-wal`), true)
+  assert.equal(existsSync(sessionDbPath(home, 'orphan-old')), false)
+  assert.equal(existsSync(`${sessionDbPath(home, 'orphan-old')}-wal`), false)
+  assert.equal(existsSync(`${sessionDbPath(home, 'orphan-old')}-shm`), false)
+  assert.equal(existsSync(join(convDir, 'dangling.db-wal')), false)
+  assert.equal(existsSync(sessionDbPath(extGeminiDir, 'ext-old')), true, 'external user home must never be pruned')
+
+  // 3) Verify afterStep immediately removes ephemeral compaction DB files.
+  const ephemComp = sessionDbPath(home, 'compact-temp-1')
+  touch(ephemComp, 'temp-compaction', freshTime)
+  const compConv = runtime.createConversation('dsh-1|compaction', 'compaction', 'dsh-1')
+  compConv.accountId = 'default'
+  compConv.sessionId = 'compact-temp-1'
+  compConv.process = { async closeSession() {} }
+  await runtime.afterStep(compConv)
+  assert.equal(existsSync(ephemComp), false, 'ephemeral compaction DB must be deleted immediately in afterStep')
+
+  // 4) Direct helper sanity check with empty keep set.
+  const direct = pruneOrphanConversationDbs(home, new Set(['indexed-old', 'live-old', 'recent-unindexed', 'wal-active']), { now })
+  assert.equal(direct.removed, 0)
 })

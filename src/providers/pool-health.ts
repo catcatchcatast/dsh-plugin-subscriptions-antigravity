@@ -176,6 +176,14 @@ export class PoolHealthRegistry {
     return earliest
   }
 
+  /** Clear a transient member-scoped cooldown (`SERVER` / `TIMEOUT`) after a live stream succeeds on that member. */
+  clearTransient(key: string): void {
+    const record = this.records.get(key)
+    if (record !== undefined && (record.reason === 'SERVER' || record.reason === 'TIMEOUT')) {
+      this.records.delete(key)
+    }
+  }
+
   /** Drop records of one provider, or of a single account when given (auth changes). */
   clear(provider: ProviderId, account?: string): void {
     const prefix = account === undefined ? `${provider}/` : `${provider}/${account}/`

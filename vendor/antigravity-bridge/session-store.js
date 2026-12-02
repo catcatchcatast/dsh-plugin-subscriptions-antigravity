@@ -30,6 +30,15 @@ export class SessionStore {
     get(dshSessionId) {
         return this.entries.get(dshSessionId);
     }
+    /** Set of all persisted ACP session ids currently referenced by this index. */
+    acpSessionIds() {
+        const ids = new Set();
+        for (const entry of this.entries.values()) {
+            if (typeof entry.acpSessionId === 'string' && entry.acpSessionId.length > 0)
+                ids.add(entry.acpSessionId);
+        }
+        return ids;
+    }
     /**
      * Record one binding and rewrite the index.
      * @param dshSessionId - DSH session id.

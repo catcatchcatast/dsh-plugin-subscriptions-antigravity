@@ -921,6 +921,64 @@ test('stream: a transport failure on a single-member pool is reported as TRANSPO
   assert.ok(warnings.some(message => message.startsWith('pool "m" exhausted: 1 of 1 member(s) failed')), 'the exhaustion is logged')
 })
 
+test('stream: a transient SERVER overload on a single-member pool does not park the member for other sessions', async () => {
+  let attempt = 0
+  const codex = new FakeAdapter(() => {
+    attempt += 1
+    if (attempt === 1) {
+      return serveFail(new LlmError('Our servers are currently overloaded.', 'SERVER', { providerRetryAfterMs: 336_000 }))
+    }
+    return serveOk('main-session-ok')
+  })
+  const single = new Map<string, PoolDefinition>([
+    [poolKey('codex', 'm'), { members: [{ provider: 'codex', account: 'only', model: 'm' }] }],
+  ])
+  const { pool, health } = makePool({ codex }, { families: single })
+
+  // Subagent hits transient SERVER overload -> throws SERVER without parking the sole member.
+  await assert.rejects(
+    collect(pool.stream({ ...OPTIONS, sessionId: SessionId('subagent') })),
+    (error: unknown) => error instanceof LlmError && error.code === 'SERVER' && error.failure.providerRetryAfterMs === undefined,
+  )
+  assert.equal(health.isMemberAvailable('codex', 'only', 'm'), true)
+
+  // Main session immediately succeeds without waiting 5m36s.
+  const chunks = await collect(pool.stream({ ...OPTIONS, sessionId: SessionId('main') }))
+  assert.ok(chunks.some(c => c.type === 'text-delta' && c.text === 'main-session-ok'))
+})
+
+test('stream: an in-flight success on a multi-member pool clears a concurrent transient SERVER cooldown on that member', async () => {
+  let releaseInFlight!: () => void
+  const inFlightReady = new Promise<void>(resolve => { releaseInFlight = resolve })
+  let calls = 0
+  const codex = new FakeAdapter(async function* (_options, account) {
+    calls += 1
+    if (account === 'a1' && calls === 1) {
+      await inFlightReady
+      yield* serveOk('a1-live')
+      return
+    }
+    if (account === 'a1' && calls === 2) {
+      throw new LlmError('overloaded', 'SERVER', { providerRetryAfterMs: 300_000 })
+    }
+    yield* serveOk('a2-fallback')
+  })
+  const { pool, health } = makePool({ codex })
+
+  // Request 1 starts on a1 and is still in-flight before first chunk.
+  const req1 = collect(pool.stream({ ...OPTIONS, sessionId: SessionId('s1') }))
+  // Request 2 also picks a1 concurrently, gets SERVER overload (parks a1), and fails over to a2.
+  const res2 = await collect(pool.stream({ ...OPTIONS, sessionId: SessionId('s2') }))
+  assert.ok(res2.some(c => c.type === 'text-delta' && c.text === 'a2-fallback'))
+  assert.equal(health.isMemberAvailable('codex', 'a1', 'm'), false)
+
+  // Request 1 now produces real content on a1 -> clears a1's transient SERVER cooldown immediately.
+  releaseInFlight()
+  const res1 = await req1
+  assert.ok(res1.some(c => c.type === 'text-delta' && c.text === 'a1-live'))
+  assert.equal(health.isMemberAvailable('codex', 'a1', 'm'), true)
+})
+
 test('stream: a pool whose every member is already cooling reports the cooling reason (issue #139)', async () => {
   const codex = new FakeAdapter(() => serveOk())
   const { pool, health } = makePool({ codex })

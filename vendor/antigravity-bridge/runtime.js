@@ -34,7 +34,7 @@ import { SessionStore } from "./session-store.js";
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from "./slots.js";
 import { AiStreamProxy, canWrapUpstreamProxy } from "./stream-proxy.js";
 import { answerPermission as decidePermission, boundBridgeContent, bridgeTextBudgetBytes, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, sanitizeMcpToolArguments, stripAgentToolPrefix, toBridgeTools, validateRequiredToolArguments, } from "./tool-bridge.js";
-import { detectUsageSource, hasMissingBridgeToolDeclaration, hasUnknownBridgeToolStep, isGemini4Flagship, peekUsageCursors, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, workerMissedExperiments, } from "./usage-db.js";
+import { detectUsageSource, hasMissingBridgeToolDeclaration, hasUnknownBridgeToolStep, isGemini4Flagship, peekUsageCursors, pruneOrphanConversationDbs, readGenUsageAfter, readModelStepTail, readModelStepsAfter, removeSessionDbFiles, sessionDbPath, workerMissedExperiments, } from "./usage-db.js";
 import { delay, digest, KeyedMutex } from "./util.js";
 // The tool-bridge helpers stay importable from this module for existing consumers.
 export { boundBridgeContent, boundBridgeToolText, bridgeTextBudgetBytes, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, } from "./tool-bridge.js";
@@ -83,6 +83,10 @@ const FALLBACK_ACP_CLIENT_VERSION = '1.5.5';
 const NO_ACCOUNT_MESSAGE = '没有可用的 Antigravity 账号，请在设置页添加账号或使用本机登录。';
 const CONTINUE_PROMPT = 'Continue exactly where your previous output stopped. Do not repeat any earlier text.';
 const REROLL_CONTINUATION_PROMPT = '[HARNESS_NOTICE] Your previous attempt was discarded before reaching the user because upstream routed it to a degraded fallback node without executing any tools. Disregard any prior unexecuted draft, inspect the full context and workspace with your tools as needed, and complete my latest request above from scratch.';
+/** Minimum interval between orphan `agy/conversations/*.db` sweeps. */
+const DB_PRUNE_INTERVAL_MS = 60 * 60_000;
+/** Grace period before an unindexed `.db` file is eligible for orphan pruning. */
+const ORPHAN_DB_MIN_AGE_MS = 30 * 60_000;
 /** Owner of the ACP processes, the MCP bridge, and every conversation. */
 export class AntigravityRuntime {
     host;
@@ -112,6 +116,7 @@ export class AntigravityRuntime {
     /** Bounded per-request recovery counter when a worker fails to mount DSH MCP tools; survives conversation eviction. */
     mcpRecoveries = new Map();
     sweeper;
+    lastDbPruneAt = 0;
     lastTurn;
     overrides = {};
     /** Per-runtime bearer secret authenticating `POST /hook` calls in `hybrid` mode. */
@@ -898,6 +903,7 @@ export class AntigravityRuntime {
             this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels);
             this.lastError = undefined;
             await proc.closeSession(result.sessionId);
+            removeSessionDbFiles(slot.layout.geminiDir, result.sessionId);
         }
         catch (error) {
             this.lastError = error instanceof Error ? error.message : String(error);
@@ -2855,7 +2861,12 @@ export class AntigravityRuntime {
         conv.lastUsed = Date.now();
         const idle = this.isIdle(conv);
         if (idle && (conv.purpose !== MAIN_PURPOSE || conv.key.startsWith('anon-'))) {
-            await this.resetSession(conv);
+            const ephemeralSessionId = conv.sessionId;
+            const ephemeralSlot = conv.accountId !== undefined ? this.slots.get(conv.accountId) : undefined;
+            await this.resetSession(conv, false, true);
+            if (ephemeralSlot !== undefined && ephemeralSessionId !== undefined) {
+                removeSessionDbFiles(ephemeralSlot.layout.geminiDir, ephemeralSessionId);
+            }
             this.conversations.delete(conv.key);
             return;
         }
@@ -3207,6 +3218,43 @@ export class AntigravityRuntime {
             slot.frontCwd = undefined;
             slot.state = 'idle';
         }
+        if (now - this.lastDbPruneAt >= DB_PRUNE_INTERVAL_MS) {
+            this.lastDbPruneAt = now;
+            this.pruneOrphanSessionDbs(now);
+        }
+    }
+    /**
+     * Reclaim unreferenced `agy/conversations/*.db` files under plugin-owned account
+     * directories without touching active in-memory sessions, persisted `session-index.json`
+     * bindings, recently modified files, or custom external `home` paths.
+     */
+    pruneOrphanSessionDbs(now = Date.now(), minAgeMs = ORPHAN_DB_MIN_AGE_MS) {
+        const keep = this.sessions.acpSessionIds();
+        for (const conv of this.conversations.values()) {
+            if (conv.sessionId !== undefined && conv.sessionId.length > 0)
+                keep.add(conv.sessionId);
+        }
+        const seenDirs = new Set();
+        let totalRemoved = 0;
+        let totalFreed = 0;
+        for (const slot of this.slots.values()) {
+            // Skip custom external homes declared by the user; only prune plugin-managed cache dirs.
+            if (slot.layout.declaredHome.length > 0)
+                continue;
+            const dirKey = process.platform === 'win32'
+                ? slot.layout.geminiDir.toLowerCase()
+                : slot.layout.geminiDir;
+            if (seenDirs.has(dirKey))
+                continue;
+            seenDirs.add(dirKey);
+            const result = pruneOrphanConversationDbs(slot.layout.geminiDir, keep, { now, minAgeMs });
+            totalRemoved += result.removed;
+            totalFreed += result.freedBytes;
+        }
+        if (totalRemoved > 0) {
+            this.host.log.info(`antigravity-acp: pruned ${totalRemoved} orphan conversation DB(s), freed ${(totalFreed / 1048576).toFixed(1)} MiB`);
+        }
+        return { removed: totalRemoved, freedBytes: totalFreed };
     }
     /**
      * Mint a fresh 48-bit hex turn tag (`agy_<tag>_<n>`) disjoint from every

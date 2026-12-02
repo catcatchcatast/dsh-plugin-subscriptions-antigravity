@@ -17,7 +17,7 @@ npm pack --ignore-scripts
 在目标设备上安装到实际使用的 profile（下例为 `web`），再重启对应的 DSH 应用或服务：
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/dsh-plugin-subscriptions-0.9.14-local.21.tgz
+dsh plugin --profile web add /absolute/path/to/dsh-plugin-subscriptions-0.9.14-local.22.tgz
 ```
 
 未指定 `engineMode` 时默认使用 `hybrid`；显式选择的 `bridge` 或 `native` 仍然生效。

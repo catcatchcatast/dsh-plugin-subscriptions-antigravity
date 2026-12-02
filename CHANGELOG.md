@@ -1,5 +1,12 @@
 # 变更记录
 
+## 0.9.14-local.22
+
+- 订阅池冷却修复（`pool.ts` / `pool-health.ts`）：单成员池遇瞬态 `SERVER` / `TIMEOUT` 不再写入全局共享冷却，交由当前失败会话走 DSH 单会话退避，避免单个子智能体过载连坐锁死主会话；多成员池某成员吐出真实内容时调用 `clearTransient()` 清除并发撞出的瞬态 `SERVER` / `TIMEOUT` 冷却（不碰 `QUOTA` / `RATE_LIMIT` / `AUTH`）。
+- 插件侧自动清理 `agy/conversations/*.db` 孤儿会话库（`runtime.js` / `usage-db.js` / `session-store.js`）：`warmup` 及 `compaction` 等一次性辅助会话关闭后即时删库；每小时自动清扫插件自有隔离目录下既不在内存活跃会话、又不在 `session-index.json`（≤128 条）且 `.db`/`.db-wal` 均超过 30 分钟未写入的孤儿库，跳过自定义外部 `home`。
+- Pool health fix (`pool.ts` / `pool-health.ts`): skip shared cooldown on single-member pools for transient `SERVER`/`TIMEOUT` errors so one overloaded subagent never blocks active main sessions; clear transient `SERVER`/`TIMEOUT` cooldown via `clearTransient()` once a multi-member pool produces real output.
+- Automatic `agy/conversations/*.db` cleanup (`runtime.js` / `usage-db.js` / `session-store.js`): immediately remove ephemeral `warmup`/`compaction` DB files on close, and hourly prune orphan DBs under plugin-managed homes that are unreferenced by memory or `session-index.json` with a 30-minute `.db`/`.db-wal` grace period while skipping custom external homes.
+
 ## 0.9.14-local.21
 
 - 全面优化内置 Antigravity bridge 的额度效率与稳定性（P0/P1/P2）：

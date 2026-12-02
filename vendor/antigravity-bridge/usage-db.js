@@ -5,7 +5,7 @@
  * and evaluate the 5-dimensional shadow-degradation fingerprint.
  * @module dsh-llm-antigravity-acp/usage-db
  */
-import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { AGENT_TOOL_PREFIX } from "./history.js";
@@ -24,13 +24,134 @@ function loadDatabaseSync() {
     return cachedDatabaseSync ?? undefined;
 }
 /**
+ * Resolve the SQLite conversation store directory under one Antigravity home.
+ * @param home - isolated Antigravity home directory.
+ * @returns absolute path to `agy/conversations`.
+ */
+export function conversationsDir(home) {
+    return join(home, 'agy', 'conversations');
+}
+/**
  * Resolve the SQLite conversation DB path for one ACP session.
  * @param home - isolated Antigravity home directory.
  * @param sessionId - ACP session id.
  * @returns absolute path to `<sessionId>.db`.
  */
 export function sessionDbPath(home, sessionId) {
-    return join(home, 'agy', 'conversations', `${sessionId}.db`);
+    return join(conversationsDir(home), `${sessionId}.db`);
+}
+/**
+ * Best-effort removal of one session's SQLite DB and WAL/SHM sidecars.
+ * Transient file-lock errors (e.g. Windows handle release lag) are swallowed so
+ * cleanup never disrupts callers; a later orphan sweep reaps any leftover file.
+ * @param home - isolated Antigravity home directory.
+ * @param sessionId - ACP session id.
+ * @returns true when the primary `.db` file no longer exists on disk.
+ */
+export function removeSessionDbFiles(home, sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0 || /[/\\]/.test(sessionId))
+        return false;
+    const dbPath = sessionDbPath(home, sessionId);
+    for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try {
+            rmSync(candidate, { force: true });
+        }
+        catch { /* best-effort; Windows may briefly hold handle after closeSession */ }
+    }
+    return !existsSync(dbPath);
+}
+function safeStat(filePath) {
+    try {
+        return statSync(filePath);
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * Remove orphan `agy/conversations/*.db` files (and dangling `-wal`/`-shm` sidecars)
+ * that are neither in `keepSessionIds` nor modified within `minAgeMs`.
+ * Checks both `.db` and `.db-wal` modification times so an active WAL writer is never pruned.
+ * @param home - plugin-owned isolated Antigravity home directory.
+ * @param keepSessionIds - active and persisted ACP session ids to preserve.
+ * @param options - optional `{ minAgeMs, now }` overrides.
+ * @returns count of removed DBs and reclaimed bytes.
+ */
+export function pruneOrphanConversationDbs(home, keepSessionIds, options = {}) {
+    const dir = conversationsDir(home);
+    if (!existsSync(dir))
+        return { removed: 0, freedBytes: 0 };
+    const now = options.now ?? Date.now();
+    const minAgeMs = options.minAgeMs ?? 30 * 60_000;
+    let entries;
+    try {
+        entries = readdirSync(dir, { withFileTypes: true });
+    }
+    catch {
+        return { removed: 0, freedBytes: 0 };
+    }
+    let removed = 0;
+    let freedBytes = 0;
+    const remainingDbNames = new Set();
+    for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.db'))
+            continue;
+        const sessionId = entry.name.slice(0, -3);
+        const fullPath = join(dir, entry.name);
+        if (sessionId.length === 0 || keepSessionIds.has(sessionId)) {
+            remainingDbNames.add(entry.name);
+            continue;
+        }
+        const st = safeStat(fullPath);
+        if (st === undefined)
+            continue;
+        const walPath = `${fullPath}-wal`;
+        const shmPath = `${fullPath}-shm`;
+        const walSt = safeStat(walPath);
+        const latestMtime = walSt !== undefined ? Math.max(st.mtimeMs, walSt.mtimeMs) : st.mtimeMs;
+        if (now - latestMtime < minAgeMs) {
+            remainingDbNames.add(entry.name);
+            continue;
+        }
+        const shmSt = safeStat(shmPath);
+        const bytesBefore = st.size + (walSt?.size ?? 0) + (shmSt?.size ?? 0);
+        for (const candidate of [fullPath, walPath, shmPath]) {
+            try {
+                rmSync(candidate, { force: true });
+            }
+            catch { /* best-effort */ }
+        }
+        if (!existsSync(fullPath)) {
+            removed += 1;
+            freedBytes += bytesBefore;
+        }
+        else {
+            remainingDbNames.add(entry.name);
+        }
+    }
+    // Sweep dangling `-wal` / `-shm` sidecars whose parent `.db` is already gone.
+    for (const entry of entries) {
+        if (!entry.isFile())
+            continue;
+        let parentDbName;
+        if (entry.name.endsWith('.db-wal'))
+            parentDbName = entry.name.slice(0, -4);
+        else if (entry.name.endsWith('.db-shm'))
+            parentDbName = entry.name.slice(0, -4);
+        if (parentDbName === undefined || remainingDbNames.has(parentDbName))
+            continue;
+        const fullPath = join(dir, entry.name);
+        const st = safeStat(fullPath);
+        if (st === undefined || now - st.mtimeMs < minAgeMs)
+            continue;
+        try {
+            rmSync(fullPath, { force: true });
+            if (!existsSync(fullPath))
+                freedBytes += st.size;
+        }
+        catch { /* best-effort */ }
+    }
+    return { removed, freedBytes };
 }
 function readVarint(buf, offset) {
     let value = 0n;

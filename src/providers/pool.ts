@@ -295,13 +295,20 @@ export class PoolAdapter extends LlmAdapter {
         const classification = classifyPoolFailure(error, member.provider)
         if (classification.action === 'throw') throw error
         if ('cooldownMs' in classification) {
-          this.options.health.markUnavailable(
-            classification.scope === 'account'
-              ? accountKey(member.provider, member.account)
-              : memberKey(member.provider, member.account, member.model),
-            classification.cooldownMs,
-            classification.reason,
-          )
+          const isTransientMemberFailure = classification.scope === 'member'
+            && (classification.reason === 'SERVER' || classification.reason === 'TIMEOUT')
+          // Only park a member for transient SERVER/TIMEOUT failures when the pool actually
+          // has another member to fail over to; on a single-member pool, shared cooldowns
+          // stall unrelated healthy sessions (e.g. a subagent overload blocking the main turn).
+          if (!isTransientMemberFailure || members.length > 1) {
+            this.options.health.markUnavailable(
+              classification.scope === 'account'
+                ? accountKey(member.provider, member.account)
+                : memberKey(member.provider, member.account, member.model),
+              classification.cooldownMs,
+              classification.reason,
+            )
+          }
           // Re-poll after quota failure, preserving known exhaustion on other
           // model lanes if that lookup fails. Usage-endpoint cooldowns remain.
           // Transient/auth failures say nothing about quota — keep the cache.
@@ -317,6 +324,7 @@ export class PoolAdapter extends LlmAdapter {
         if (error instanceof LlmError && error.code === EMPTY_RESPONSE_CODE) emptied.push(member)
         continue
       }
+      this.options.health.clearTransient(memberKey(member.provider, member.account, member.model))
       this.remember(options.model, options.sessionId, member)
       // Past the first content chunk there is no clean attempt boundary: whatever
       // the member does next (including failing) reaches the caller as-is.
