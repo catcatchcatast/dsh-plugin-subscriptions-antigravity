@@ -16,7 +16,7 @@ corepack pnpm run build
 corepack pnpm test
 node --test test/bridge-bundle.mjs
 npm pack --ignore-scripts
-dsh plugin --profile web add /absolute/path/to/dsh-plugin-subscriptions-0.9.14-local.20.tgz
+dsh plugin --profile web add /absolute/path/to/dsh-plugin-subscriptions-0.9.14-local.21.tgz
 ```
 
 Replace `web` with your target profile and restart its DSH application or service. In **Settings → Subscriptions → Antigravity → Manage**, choose which CLI-advertised models appear in the model picker. The status-bar badge shows quota usage and reset times. Google accounts are prefetched with at least five minutes between automatic queries; opening the popover does not trigger another query. When `agy` does not provide a reset time, the details show `—` rather than an expired reset; zero usage still shows `0%`.

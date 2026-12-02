@@ -27,6 +27,33 @@ export const LOCKED_CONTEXT_WINDOW = 256_000;
 export const UNLOCKED_CONTEXT_WINDOW = 1_048_576;
 /** GPT-OSS 120B keeps its own 128K-class window and is not covered by the unlock. */
 export const GPT_OSS_CONTEXT_WINDOW = 131_072;
+/** Parse a CLI `settings.json` `contextWindow` label (`256K`, `512K`, `1M`, or token count). */
+export function parseContextWindowLabel(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0)
+        return Math.floor(raw);
+    if (typeof raw !== 'string')
+        return undefined;
+    const text = raw.trim();
+    const match = /^(\d+(?:\.\d+)?)\s*([km])?$/i.exec(text);
+    if (match === null)
+        return undefined;
+    const value = Number(match[1]);
+    if (!Number.isFinite(value) || value <= 0)
+        return undefined;
+    const unit = match[2]?.toLowerCase();
+    if (unit === 'm')
+        return Math.floor(value * 1_048_576);
+    if (unit === 'k')
+        return Math.floor(value * 1_024);
+    return Math.floor(value);
+}
+/** Read the active `agy` `contextWindow` ceiling (in tokens) from `<geminiDir>/agy/settings.json`. */
+export function readSeededContextWindowTokens(geminiDir) {
+    const settings = readJson(join(geminiDir, 'agy', 'settings.json'));
+    return parseContextWindowLabel(settings.contextWindow)
+        ?? parseContextWindowLabel(DEFAULT_SEEDED_CONTEXT_WINDOW)
+        ?? 524_288;
+}
 /**
  * Append a `GODEBUG` key=value token unless that key is already explicitly set.
  * @param existing - current `GODEBUG` string, if any.

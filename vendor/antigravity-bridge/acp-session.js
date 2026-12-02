@@ -21,7 +21,7 @@ import { digest } from "./util.js";
 export const MAIN_PURPOSE = 'main';
 /** Fresh bookkeeping for one ACP session. */
 export function freshReanswer() {
-    return { rounds: 0, key: undefined, blocks: [], blocksAreReplay: false, granted: 0, awaiting: false, freshSession: false };
+    return { rounds: 0, key: undefined, blocks: [], blocksAreReplay: false, granted: 0, awaiting: false, freshSession: false, freshRebuilds: 0 };
 }
 /** Snapshot the conflict, identity, and liveness facts the permission gate reads. */
 export function permissionState(conv) {

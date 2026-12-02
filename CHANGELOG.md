@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.9.14-local.21
+
+- 全面优化内置 Antigravity bridge 的额度效率与稳定性（P0/P1/P2）：
+  - 用户中止及上游瞬态错误（429/网络/超时/服务端/空回复）不再销毁热会话，仅 worker/会话致命错误才重建；冷重放按 `agy/settings.json` 实际窗口限流并在 `bridge` 模式扣除系统提示词字节，超大单条消息优雅截断，识别 `agy` 原生压缩（`step_type=23, status=3`）与纯文本短 ACK 避免 4× 全量重放。
+  - 解除 `purpose: 'compaction'` 禁用以打通 Antigravity 切换至其他模型的压缩链路，默认使用 `low` 档并在结束后自动回收临时会话。
+  - 修复 `hybrid` Hook 长命令 85s 误继发与 300s `fetch` 超时（改用 `node:http`）、`reanswer` 丢失 `hookDshSchemas`、重答冷重建上限锁定 1 次。
+  - 改为单次 SQLite 打开与 $O(1)$ 增量对账、并行工具降级门禁原子去重、空闲/退出清理 `AiStreamProxy` 并感知代理热变更、Windows 路径与 Hook 编码修复、配额 30s 失败负缓存及跳过禁用账号预取。
+- Optimize Antigravity bridge quota efficiency and stability (P0/P1/P2): preserve warm sessions across clean aborts and transient errors, bound cold replay to seeded `agy` context window with safe truncation and compaction/short-ACK awareness, unblock `purpose: 'compaction'` for cross-model switching at `low` effort, fix `hybrid` hook relay/timeout/schema restore, switch usage reconciliation to $O(1)$ incremental cursors, deduplicate parallel tool-gate verdicts, clean up/refresh `AiStreamProxy`, fix Windows hook/path/empty-table handling, cap reanswer fresh rebuilds, and add 30s negative quota caching plus disabled-account prefetch skip.
+
 ## 0.9.14-local.20
 
 - 同步 [bridge `3a69acf3`](https://github.com/catcatchcatast/dsh-antigravity-bridge/commit/3a69acf3d2962e08bc29c3884e0d96782825e487)：hybrid 模式支持在回合中途追加引导，仅在检测到哨兵并触发 `PostInvocation` 时通过 `injectSteps` 注入。

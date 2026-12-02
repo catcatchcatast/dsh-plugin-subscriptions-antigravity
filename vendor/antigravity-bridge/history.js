@@ -28,6 +28,17 @@ export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000;
  * a replay prompt.
  */
 export const LOCKED_REPLAY_BUDGET_BYTES = 160_000;
+/**
+ * Safe cold-replay history UTF-8 byte ceiling for a given `agy` context window
+ * (in tokens), keeping multi-fragment handoff well below `agy`'s native
+ * auto-compaction threshold (~2.4 UTF-8 bytes/token for CJK + JSON tool logs,
+ * reserving ~38% headroom for system prompt, tool contracts, and live input).
+ */
+export function replayBudgetBytesForWindow(contextTokens) {
+    if (!Number.isFinite(contextTokens) || contextTokens <= 0)
+        return Math.floor(524_288 * 0.62 * 2.4);
+    return Math.min(UNLOCKED_REPLAY_BUDGET_BYTES, Math.max(64_000, Math.floor(contextTokens * 0.62 * 2.4)));
+}
 const HISTORY_OPEN = '<dsh_history>\n';
 const HISTORY_CLOSE = '\n</dsh_history>\n\n';
 export const BRIDGE_TEXT_BYTES = 192_000 - 4_096;
@@ -739,8 +750,10 @@ function historyTranscript(history, budget) {
         const separator = parts.length === 0 ? 0 : 2;
         const bytes = utf8Bytes(rendered);
         if (used + separator + bytes > budget) {
-            if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-                const truncated = truncatedToolTranscript(message, budget);
+            if (parts.length === 0 && budget > 1024) {
+                const truncated = message.role === 'tool'
+                    ? truncatedToolTranscript(message, budget)
+                    : truncatedMessageTranscript(message, rendered, budget);
                 if (truncated !== undefined) {
                     parts.unshift(truncated);
                     dropped = index;
@@ -772,6 +785,31 @@ function truncatedToolTranscript(message, budget) {
         const bytes = utf8Bytes(rendered);
         if (bytes <= budget)
             return rendered;
+        limit -= bytes - budget;
+    }
+    return undefined;
+}
+function truncatedMessageTranscript(message, rendered, budget) {
+    const marker = '\n[message truncated to fit the context replay budget]';
+    const markerBytes = utf8Bytes(marker);
+    if (budget <= markerBytes + 64)
+        return undefined;
+    if (message.role === 'assistant') {
+        const suffix = `${marker}\n</assistant>`;
+        const suffixBytes = utf8Bytes(suffix);
+        if (budget <= suffixBytes + 32)
+            return undefined;
+        // Truncate already-rendered transcript directly while preserving closing `</assistant>`.
+        return `${headWithinBytes(rendered, budget - suffixBytes)}${suffix}`;
+    }
+    let limit = budget - markerBytes;
+    const raw = renderBlocks(message.content);
+    for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
+        const content = [{ type: 'text', text: `${headWithinBytes(raw, limit)}${marker}` }];
+        const candidate = renderTranscript([{ ...message, content }]);
+        const bytes = utf8Bytes(candidate);
+        if (bytes <= budget)
+            return candidate;
         limit -= bytes - budget;
     }
     return undefined;

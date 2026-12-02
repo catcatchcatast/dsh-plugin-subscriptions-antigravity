@@ -22,6 +22,7 @@ export function newSlot(layout, envDefaults) {
         starting: undefined,
         streamProxy: undefined,
         streamProxyKey: undefined,
+        resolvedProxyDigest: undefined,
         engineMode: undefined,
         frontCwd: undefined,
         state: 'idle',

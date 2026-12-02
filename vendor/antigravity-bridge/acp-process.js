@@ -9,6 +9,10 @@
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import { AcpTurn } from "./conversation.js";
 import { JsonRpcPeer, JsonRpcRemoteError } from "./jsonrpc.js";
+import { hasCompactionStepAfter, peekMaxStepIdx } from "./usage-db.js";
+import { delay } from "./util.js";
+const STRICT_ACK_RE = /^[`"'*\s]*ACK[`"'*.!\s]*$/i;
+const SHORT_ACK_RE = /\b(?:ack|acknowledged|understood|received|noted|ok)\b|^(?:已?收到|明白|好的|了解)[。！!.\s]*$/i;
 /** One running `agy acp` front with its initialized link. */
 export class AcpProcess {
     options;
@@ -135,14 +139,22 @@ export class AcpProcess {
         receipt.onUpstreamRetry = error => deadline.abort(error);
         receipt.watchIdleRecovery(() => !signal?.aborted, cancelOnce, error => deadline.abort(error));
         const stop = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+        let sawToolCall = false;
         this.listeners.set(sessionId, {
             onUpdate: update => {
+                if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+                    sawToolCall = true;
                 receipt.onUpdate(update);
                 if (update.sessionUpdate === 'config_option_update')
                     previous.onUpdate(update);
             },
-            onPermission: () => ({ outcome: 'cancelled' }),
+            onPermission: () => {
+                sawToolCall = true;
+                return { outcome: 'cancelled' };
+            },
         });
+        const dbPath = recovery?.dbPath;
+        const beforeStepIdx = dbPath ? peekMaxStepIdx(dbPath) : -1;
         try {
             const result = await this.link().request('session/prompt', {
                 sessionId, prompt: [{ type: 'text', text }],
@@ -158,8 +170,27 @@ export class AcpProcess {
             stop.throwIfAborted();
             if (receipt.resumeAfterIdleCancel(result))
                 return 'retry';
-            if (result.stopReason !== 'end_turn' || !/^[`"'*\s]*ACK[`"'*.!\s]*$/i.test(reply)) {
-                throw new LlmError(`History fragment was not acknowledged (${result.stopReason}): ${reply.trim().slice(0, 80)}`, 'TRANSPORT');
+            const trimmed = reply.trim();
+            const acked = result.stopReason === 'end_turn'
+                && (STRICT_ACK_RE.test(reply)
+                    || (!sawToolCall && trimmed.length > 0 && trimmed.length <= 64 && SHORT_ACK_RE.test(trimmed)));
+            if (!acked) {
+                // If `agy` triggered native auto-compaction (`step_type = 23, status = 3`) while ingesting
+                // this fragment, it already summarized the fragment into `<summary>` and dropped
+                // the transient "Reply only ACK" instruction. Retry briefly for SQLite WAL lag, then
+                // keep the compacted session instead of destroying it and burning repeated full retries.
+                if (result.stopReason === 'end_turn' && dbPath) {
+                    let compacted = hasCompactionStepAfter(dbPath, beforeStepIdx);
+                    for (let attempt = 0; !compacted && !stop.aborted && attempt < 3; attempt++) {
+                        await delay(25);
+                        compacted = hasCompactionStepAfter(dbPath, beforeStepIdx);
+                    }
+                    if (compacted) {
+                        this.options.log?.(`acp: history fragment triggered native compaction in ${sessionId}; keeping compacted session`);
+                        return 'ack';
+                    }
+                }
+                throw new LlmError(`History fragment was not acknowledged (${result.stopReason}): ${trimmed.slice(0, 80)}`, 'TRANSPORT');
             }
             return 'ack';
         }

@@ -500,6 +500,95 @@ export function hasUnknownBridgeToolStep(dbPath, afterStepIdx) {
         return false;
     }
 }
+/** Whether `agy` recorded a completed native compaction/checkpoint step (`step_type = 23, status = 3`) after `afterStepIdx`. */
+export function hasCompactionStepAfter(dbPath, afterStepIdx) {
+    if (!existsSync(dbPath))
+        return false;
+    const Database = loadDatabaseSync();
+    if (Database === undefined)
+        return false;
+    try {
+        const db = new Database(dbPath, { readOnly: true, timeout: 100 });
+        try {
+            const row = db.prepare('SELECT 1 AS hit FROM steps WHERE step_type = 23 AND status = 3 AND idx > ? LIMIT 1').get(afterStepIdx);
+            return row !== undefined;
+        }
+        finally {
+            db.close();
+        }
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Read `steps` and `gen_metadata` high-water cursors in one SQLite open.
+ * Tolerates legacy DBs without a `gen_metadata` table via an inner try/catch.
+ */
+export function peekUsageCursors(dbPath) {
+    const empty = { maxStepIdx: -1, maxModelStepIdx: -1, maxGenIdx: -1 };
+    if (!existsSync(dbPath))
+        return empty;
+    const Database = loadDatabaseSync();
+    if (Database === undefined)
+        return empty;
+    try {
+        const db = new Database(dbPath, { readOnly: true, timeout: 100 });
+        try {
+            let maxStepIdx = -1;
+            let maxModelStepIdx = -1;
+            let maxGenIdx = -1;
+            try {
+                const row = db.prepare('SELECT COALESCE(MAX(idx), -1) AS maxStepIdx, COALESCE(MAX(CASE WHEN step_type = 15 AND status = 3 THEN idx END), -1) AS maxModelStepIdx FROM steps').get();
+                maxStepIdx = asIndex(row?.['maxStepIdx']) ?? -1;
+                maxModelStepIdx = asIndex(row?.['maxModelStepIdx']) ?? -1;
+            }
+            catch { /* steps table not yet initialized */ }
+            try {
+                const genRow = db.prepare('SELECT COALESCE(MAX(idx), -1) AS maxGenIdx FROM gen_metadata').get();
+                maxGenIdx = asIndex(genRow?.['maxGenIdx']) ?? -1;
+            }
+            catch { /* legacy agy DB without gen_metadata */ }
+            return { maxStepIdx, maxModelStepIdx, maxGenIdx };
+        }
+        finally {
+            db.close();
+        }
+    }
+    catch {
+        return empty;
+    }
+}
+/**
+ * Detect whether a session DB has the `gen_metadata` table (`'gen'`) or only `steps` (`'steps'`),
+ * returning `undefined` while the DB is uninitialized or transiently locked so callers do not
+ * prematurely latch `'steps'` on an empty new DB.
+ */
+export function detectUsageSource(dbPath) {
+    if (!existsSync(dbPath))
+        return undefined;
+    const Database = loadDatabaseSync();
+    if (Database === undefined)
+        return undefined;
+    try {
+        const db = new Database(dbPath, { readOnly: true, timeout: 100 });
+        try {
+            const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')").all();
+            const names = new Set(rows.map(r => r?.['name']));
+            if (names.has('gen_metadata'))
+                return 'gen';
+            if (names.has('steps'))
+                return 'steps';
+            return undefined;
+        }
+        finally {
+            db.close();
+        }
+    }
+    catch {
+        return undefined;
+    }
+}
 function readTailUtf8(path, maxBytes) {
     if (!existsSync(path))
         return undefined;

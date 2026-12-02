@@ -22,11 +22,11 @@ import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS, isNativeFamily } from "./config.js";
 import { bridgeResultText, buildHookOverwriteDecision, cleanupHybridHooks, cleanupSessionShadow, HYBRID_SHADOW_DIR, needsPriorObservationError, prepareHybridHooks, snapshotPreEditFile, syncHookInjectFlag, translateHookCall, } from "./hook-bridge.js";
 import { AcpTurn, idleError, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBridgeToolsMissingFailure, isReanswerFailure, pumpStep, relayNotice, reportsUpstream429, upstreamRequestId } from "./conversation.js";
-import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE_TEXT_BYTES, bridgeSystemIdentity, inputPrompt, prepareNativeRequest, splitReplay, renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, } from "./history.js";
+import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE_TEXT_BYTES, bridgeSystemIdentity, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, splitReplay, renderFullToolContracts, renderTranscript, replayBudgetBytesForWindow, replayPrompt, splitSystem, } from "./history.js";
 import { labeled } from "./labels.js";
 import { JsonRpcClosedError, JsonRpcRemoteError } from "./jsonrpc.js";
 import { McpBridge } from "./mcp-bridge.js";
-import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, GPT_OSS_CONTEXT_WINDOW, readVersion, resolveAgyBinary, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
+import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, GPT_OSS_CONTEXT_WINDOW, readSeededContextWindowTokens, readVersion, resolveAgyBinary, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
 import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota } from "./quota.js";
 import { RouteHealth } from "./route-health.js";
 import { binaryDigest, pluginBuildDigest } from "./run-fingerprint.js";
@@ -34,7 +34,7 @@ import { SessionStore } from "./session-store.js";
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from "./slots.js";
 import { AiStreamProxy, canWrapUpstreamProxy } from "./stream-proxy.js";
 import { answerPermission as decidePermission, boundBridgeContent, bridgeTextBudgetBytes, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, sanitizeMcpToolArguments, stripAgentToolPrefix, toBridgeTools, validateRequiredToolArguments, } from "./tool-bridge.js";
-import { hasGenMetadata, hasMissingBridgeToolDeclaration, hasUnknownBridgeToolStep, isGemini4Flagship, peekMaxGenMetadataIdx, peekMaxModelStepIdx, peekMaxStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, workerMissedExperiments, } from "./usage-db.js";
+import { detectUsageSource, hasMissingBridgeToolDeclaration, hasUnknownBridgeToolStep, isGemini4Flagship, peekUsageCursors, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, workerMissedExperiments, } from "./usage-db.js";
 import { delay, digest, KeyedMutex } from "./util.js";
 // The tool-bridge helpers stay importable from this module for existing consumers.
 export { boundBridgeContent, boundBridgeToolText, bridgeTextBudgetBytes, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, } from "./tool-bridge.js";
@@ -408,6 +408,7 @@ export class AntigravityRuntime {
         slot.starting = undefined;
         slot.streamProxy = undefined;
         slot.streamProxyKey = undefined;
+        slot.resolvedProxyDigest = undefined;
         slot.engineMode = undefined;
         slot.frontCwd = undefined;
         slot.state = 'idle';
@@ -825,6 +826,13 @@ export class AntigravityRuntime {
         }
         return false;
     }
+    resolvedProxyDigestFor(slot) {
+        const idleSec = this.streamIdleTimeoutSec();
+        const midSec = this.streamMidTimeoutSec();
+        const resolvedEnv = this.host.resolveChildEnv?.(slot.env) ?? slot.env;
+        const upstreamProxy = proxyUrlFromEnv(resolvedEnv);
+        return digest([idleSec, midSec, upstreamProxy, String(resolvedEnv.NO_PROXY ?? ''), String(resolvedEnv.no_proxy ?? '')]);
+    }
     async ensureSlotReady(slot, preferredCwd) {
         if (this.disposed)
             throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
@@ -836,9 +844,15 @@ export class AntigravityRuntime {
             && preferredCwd !== undefined
             && slot.process?.alive === true
             && slot.frontCwd !== undefined
-            && slot.frontCwd !== preferredCwd
+            && !samePath(slot.frontCwd, preferredCwd)
             && !this.slotHasLiveSessions(slot.process)) {
             this.stopSlotProcess(slot, 'Restarting idle native ACP front in session working directory.');
+        }
+        else if (slot.process?.alive === true
+            && slot.resolvedProxyDigest !== undefined
+            && !this.slotHasLiveSessions(slot.process)
+            && slot.resolvedProxyDigest !== this.resolvedProxyDigestFor(slot)) {
+            this.stopSlotProcess(slot, 'Proxy configuration changed; restarting idle ACP front.');
         }
         if (slot.process?.alive === true)
             return slot.process;
@@ -917,6 +931,7 @@ export class AntigravityRuntime {
                 slot.streamProxy = undefined;
             }
             slot.streamProxyKey = undefined;
+            slot.resolvedProxyDigest = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
             slot.state = 'idle';
@@ -980,9 +995,6 @@ export class AntigravityRuntime {
             throw new LlmError(labeled('AUTH', NO_ACCOUNT_MESSAGE), 'AUTH');
         }
         const declaredPurpose = options.purpose;
-        if (declaredPurpose === 'compaction') {
-            throw new LlmError(labeled('COMPACTION_DISABLED', '已对 Antigravity / Google 模型禁用 DSH 压缩，上下文压缩由 agy 原生接管。'), 'COMPACTION_DISABLED');
-        }
         const purpose = declaredPurpose !== undefined && declaredPurpose.length > 0 ? declaredPurpose : MAIN_PURPOSE;
         const scope = options.sessionId ?? `anon-${randomBytes(6).toString('hex')}`;
         const key = `${scope}|${purpose}`;
@@ -1150,7 +1162,7 @@ export class AntigravityRuntime {
             : slot.layout.workspace;
         if (conv.sessionId !== undefined
             && ((conv.engineMode !== undefined && conv.engineMode !== desiredMode)
-                || (conv.sessionCwd !== undefined && conv.sessionCwd !== preCheckCwd))) {
+                || (conv.sessionCwd !== undefined && !samePath(conv.sessionCwd, preCheckCwd)))) {
             this.dropTurn(conv, 'Session engine mode or working directory changed; rebuilding ACP session.');
             await this.resetSession(conv);
         }
@@ -1187,7 +1199,7 @@ export class AntigravityRuntime {
             : baseWritableRoots;
         if (conv.sessionId !== undefined
             && ((conv.engineMode !== undefined && conv.engineMode !== engineMode)
-                || (conv.sessionCwd !== undefined && conv.sessionCwd !== effectiveCwd))) {
+                || (conv.sessionCwd !== undefined && !samePath(conv.sessionCwd, effectiveCwd)))) {
             this.dropTurn(conv, 'Session engine mode or working directory changed; rebuilding ACP session.');
             await this.resetSession(conv);
         }
@@ -1202,7 +1214,7 @@ export class AntigravityRuntime {
         conv.hookDshSchemas = new Map(allHookSchemas.map(schema => [schema.name, schema]));
         conv.sandboxMode = sandboxMode;
         conv.writableRoots = writableRoots;
-        const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? this.defaultEffort());
+        const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? (conv.purpose === 'compaction' ? 'low' : this.defaultEffort()));
         const key = reanswerKey(options, systemIdentity);
         const turnKey = userTurnKey(options, preparedMessages);
         if (this.turnBudgets.get(conv)?.turnKey !== turnKey)
@@ -1211,13 +1223,14 @@ export class AntigravityRuntime {
             // A different request: a pending re-answer is stale, this one starts fresh.
             conv.reanswer.key = key;
             conv.reanswer.granted = 0;
+            conv.reanswer.freshRebuilds = 0;
             conv.reanswer.blocks = [];
             conv.reanswer.blocksAreReplay = false;
             conv.reanswer.awaiting = false;
             conv.reanswer.freshSession = false;
         }
         if (conv.reanswer.awaiting) {
-            yield* this.reanswer(conv, slot, proc, options, effort, systemText, systemIdentity, preparedMessages, activeSchemas, tools, engineMode, effectiveCwd, sandboxMode, writableRoots);
+            yield* this.reanswer(conv, slot, proc, options, effort, systemText, systemIdentity, preparedMessages, activeSchemas, allHookSchemas, tools, engineMode, effectiveCwd, sandboxMode, writableRoots);
             return;
         }
         if (conv.turn !== undefined && conv.turn.pendingCalls.size > 0) {
@@ -1259,7 +1272,10 @@ export class AntigravityRuntime {
         }
         let blocks;
         if (plan.rebuild) {
-            blocks = await replayPrompt(plan.history, plan.input, this.host.readImage);
+            const reservedBytes = engineMode === 'bridge' && freshSession
+                ? promptTextBytes(addBridgeSystemInstruction([], systemText, conv.tenantKey !== undefined, plan.history.length > 0))
+                : 0;
+            blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, this.replayHistoryBudgetBytes(slot, options.model, reservedBytes));
         }
         else {
             blocks = await inputPrompt(plan.input, this.host.readImage, { omitPureToolUpdates: true });
@@ -1315,7 +1331,7 @@ export class AntigravityRuntime {
      * @param writableRoots - writable roots under `workspace-write` in `native` mode.
      * @yields stream chunks of the re-answer.
      */
-    async *reanswer(conv, slot, proc, options, effort, system, systemIdentity, messages, activeSchemas, tools, engineMode, effectiveCwd, sandboxMode, writableRoots) {
+    async *reanswer(conv, slot, proc, options, effort, system, systemIdentity, messages, activeSchemas, allHookSchemas, tools, engineMode, effectiveCwd, sandboxMode, writableRoots) {
         const state = conv.reanswer;
         const fresh = state.freshSession || conv.sessionId === undefined;
         const original = state.blocks;
@@ -1332,11 +1348,13 @@ export class AntigravityRuntime {
             const replayEscaped = state.blocksAreReplay !== true && original.length > 0;
             await this.resetSession(conv);
             conv.activeToolSchemas = new Map(activeSchemas.map(schema => [schema.name, schema]));
+            conv.hookDshSchemas = new Map(allHookSchemas.map(schema => [schema.name, schema]));
             const plan = replayEscaped
                 ? planPrompt(conv, systemIdentity, messages, this.host.config.provider)
                 : undefined;
             conv.reanswer.key = state.key;
             conv.reanswer.granted = state.granted;
+            conv.reanswer.freshRebuilds = (state.freshRebuilds ?? 0) + 1;
             conv.reanswer.blocks = original;
             conv.reanswer.blocksAreReplay = state.blocksAreReplay;
             conv.systemHash = digest(systemIdentity);
@@ -1346,7 +1364,10 @@ export class AntigravityRuntime {
             await this.openSession(conv, slot, engineMode, effectiveCwd, reanswerSystem, activeSchemas, tools, proc);
             await this.select(conv, proc, options.model, effort);
             if (plan !== undefined) {
-                blocks = await replayPrompt(plan.history, plan.input, this.host.readImage);
+                const reservedBytes = engineMode === 'bridge'
+                    ? promptTextBytes(addBridgeSystemInstruction([], reanswerSystem, conv.tenantKey !== undefined, plan.history.length > 0))
+                    : 0;
+                blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, this.replayHistoryBudgetBytes(slot, options.model, reservedBytes));
                 if (engineMode === 'bridge')
                     blocks = addBridgeSystemInstruction(blocks, reanswerSystem, conv.tenantKey !== undefined, plan.history.length > 0);
                 // A later replacement of this session must re-send the full replay, not the
@@ -1371,7 +1392,7 @@ export class AntigravityRuntime {
         if (conv.sessionId)
             nextTurn.idleRecovery.dbPath = sessionDbPath(slot.layout.geminiDir, conv.sessionId);
         const finalBlocks = await this.handoff(conv, proc, blocks, hasHistory, nextTurn.idleRecovery, options.signal);
-        if (fresh && conv.sessionId !== undefined)
+        if (conv.sessionId !== undefined)
             this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
         conv.turn = nextTurn;
         this.lastAccount = slot.layout.id;
@@ -1390,7 +1411,7 @@ export class AntigravityRuntime {
             this.sessions.forget(dshId);
             return false;
         }
-        if ((persisted.sessionCwd ?? slot.layout.workspace) !== effectiveCwd) {
+        if (!samePath(persisted.sessionCwd ?? slot.layout.workspace, effectiveCwd)) {
             this.sessions.forget(dshId);
             return false;
         }
@@ -1467,6 +1488,7 @@ export class AntigravityRuntime {
             conv.model = undefined;
             conv.effort = undefined;
             conv.dirty = false;
+            this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
             this.observeSlotCatalog(slot, settled.configOptions, settled.models?.availableModels);
             return true;
         }
@@ -1579,6 +1601,8 @@ export class AntigravityRuntime {
             genMetaCursor: -1,
             usageCursor: -1,
             stepCursor: -1,
+            reconcileStepCursor: -1,
+            reconcileGenCursor: -1,
             backfilledSteps: 0,
             health: new RouteHealth(purpose === MAIN_PURPOSE),
             reanswer: freshReanswer(),
@@ -1637,6 +1661,7 @@ export class AntigravityRuntime {
             }
             // Rebase only for bridge configuration changes; subscription policy is fixed per running child.
             slot.streamProxyKey = `${idleSec}|${midSec}|${proxyUrlFromEnv(slot.env)}`;
+            slot.resolvedProxyDigest = digest([idleSec, midSec, upstreamProxy, String(spawnEnv.NO_PROXY ?? ''), String(spawnEnv.no_proxy ?? '')]);
             if ((idleSec > 0 || midSec > 0) && canWrapUpstreamProxy(upstreamProxy)) {
                 const proxy = new AiStreamProxy({
                     host: '127.0.0.1',
@@ -1688,6 +1713,7 @@ export class AntigravityRuntime {
                 slot.streamProxy = undefined;
             }
             slot.streamProxyKey = undefined;
+            slot.resolvedProxyDigest = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
             slot.state = 'error';
@@ -1726,6 +1752,12 @@ export class AntigravityRuntime {
             if (slot.process !== proc)
                 continue;
             slot.process = undefined;
+            if (slot.streamProxy !== undefined) {
+                void slot.streamProxy.stop();
+                slot.streamProxy = undefined;
+            }
+            slot.streamProxyKey = undefined;
+            slot.resolvedProxyDigest = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
             if (!this.disposed) {
@@ -2138,6 +2170,13 @@ export class AntigravityRuntime {
         if (awaitClose && closing !== undefined)
             await closing;
     }
+    /** Compute safe cold-replay byte budget aligned with both model window and seeded `agy` `settings.json`. */
+    replayHistoryBudgetBytes(slot, model, reservedBytes = 0) {
+        const base = slot.preflight?.unlock.status === 'locked'
+            ? LOCKED_REPLAY_BUDGET_BYTES
+            : replayBudgetBytesForWindow(Math.min(this.contextWindowFor(model), readSeededContextWindowTokens(slot.layout.geminiDir)));
+        return Math.max(0, base - Math.max(0, reservedBytes));
+    }
     async handoff(conv, proc, blocks, hasHistory, recovery, signal) {
         const { parts, final } = splitReplay(blocks, hasHistory);
         if (parts.length === 0)
@@ -2153,6 +2192,8 @@ export class AntigravityRuntime {
                     signal?.throwIfAborted();
                 }
             }
+            if (recovery?.dbPath !== undefined)
+                this.pinUsageCursors(conv, recovery.dbPath);
         }
         catch (error) {
             await this.resetSession(conv);
@@ -2253,9 +2294,13 @@ export class AntigravityRuntime {
      * @param dbPath - path to its session DB.
      */
     pinUsageCursors(conv, dbPath) {
-        conv.genMetaCursor = peekMaxGenMetadataIdx(dbPath);
-        conv.usageCursor = peekMaxModelStepIdx(dbPath);
-        conv.stepCursor = peekMaxStepIdx(dbPath);
+        const cursors = peekUsageCursors(dbPath);
+        conv.genMetaCursor = cursors.maxGenIdx;
+        conv.usageCursor = cursors.maxModelStepIdx;
+        conv.stepCursor = cursors.maxStepIdx;
+        conv.reconcileStepCursor = cursors.maxModelStepIdx;
+        conv.reconcileGenCursor = cursors.maxGenIdx;
+        conv.backfilledSteps = 0;
     }
     /**
      * Forget everything known about one ACP session's usage reading: its cursors, the
@@ -2267,11 +2312,13 @@ export class AntigravityRuntime {
         conv.genMetaCursor = -1;
         conv.usageCursor = -1;
         conv.stepCursor = -1;
+        conv.reconcileStepCursor = -1;
+        conv.reconcileGenCursor = -1;
         conv.backfilledSteps = 0;
     }
     /**
      * Which table reports this ACP session's per-step usage. Decided once per session,
-     * when the session DB exists: a DB carrying `gen_metadata` rows is read only through
+     * when the session DB exists: a DB carrying `gen_metadata` table is read only through
      * the merged generation path, so one generation is never billed by both paths; an
      * old `agy` without the table keeps reading `steps`, exactly as before.
      * @param conv - the conversation being read.
@@ -2283,8 +2330,10 @@ export class AntigravityRuntime {
             return conv.usageSource;
         if (!existsSync(dbPath))
             return undefined;
-        conv.usageSource = hasGenMetadata(dbPath) ? 'gen' : 'steps';
-        return conv.usageSource;
+        const detected = detectUsageSource(dbPath);
+        if (detected !== undefined)
+            conv.usageSource = detected;
+        return detected;
     }
     /**
      * The one read path: read the generations committed since the last read, judge their
@@ -2327,9 +2376,15 @@ export class AntigravityRuntime {
      * @param effort - resolved reasoning effort.
      */
     reconcileTurnUsage(conv, dbPath, model, effort) {
-        const stepsDone = readModelStepsAfter(dbPath, -1)?.calls ?? 0;
-        const genBilled = readGenUsageAfter(dbPath, -1)?.calls ?? 0;
-        const missing = stepsDone - genBilled - conv.backfilledSteps;
+        const stepBatch = readModelStepsAfter(dbPath, conv.reconcileStepCursor);
+        const genBatch = readGenUsageAfter(dbPath, conv.reconcileGenCursor);
+        const stepsDone = stepBatch?.calls ?? 0;
+        const genBilled = genBatch?.calls ?? 0;
+        if (stepBatch !== undefined)
+            conv.reconcileStepCursor = stepBatch.maxIdx;
+        if (genBatch !== undefined)
+            conv.reconcileGenCursor = genBatch.maxIdx;
+        const missing = stepsDone - genBilled;
         if (missing <= 0)
             return;
         const gap = readModelStepTail(dbPath, missing);
@@ -2426,7 +2481,8 @@ export class AntigravityRuntime {
                     // The same-session reroll already failed once: the fallback pool's block-quantized
                     // prefix cache keeps matching this session's prefix, so the next re-answer must
                     // escape into a fresh tagged session instead of continuing in place.
-                    conv.reanswer.freshSession = conv.reanswer.granted >= SAME_SESSION_REANSWERS;
+                    conv.reanswer.freshSession = (conv.reanswer.freshRebuilds ?? 0) < 1
+                        && conv.reanswer.granted >= SAME_SESSION_REANSWERS;
                     // The refused answer is never delivered, so its usage is never reported.
                     turn.discardStagedUsage();
                     return 'degrade';
@@ -2538,12 +2594,33 @@ export class AntigravityRuntime {
                 await this.resetSession(conv, keepPersisted, true);
                 throw error;
             }
+            const failure = mapError(error);
+            const code = failureCode(failure);
+            const transient = code !== undefined && ['RATE_LIMIT', 'QUOTA', 'TRANSPORT', 'TIMEOUT', 'SERVER', 'EMPTY_RESPONSE', 'UPSTREAM_429'].includes(code);
+            if (transient && conv.process?.alive === true && !isWorkerOrSessionFatalError(error)) {
+                if (!turn.finished && conv.sessionId !== undefined)
+                    proc.cancel(conv.sessionId);
+                turn.abandon('Transient upstream failure.');
+                const settled = await Promise.race([
+                    conv.promptSettled.then(() => true, () => true),
+                    delay(5_000).then(() => false),
+                ]);
+                conv.reportedToolCalls.clear();
+                conv.turn = undefined;
+                this.clearPendingHookInjections(conv);
+                if (!settled || conv.process?.alive !== true) {
+                    conv.promptGen++;
+                    conv.dirty = true;
+                    this.sessions.forget(conv.dshSessionId);
+                }
+                throw failure;
+            }
             conv.reportedToolCalls.clear();
             conv.turn = undefined;
             this.clearPendingHookInjections(conv);
             conv.dirty = true;
             this.sessions.forget(conv.dshSessionId);
-            throw mapError(error);
+            throw failure;
         }
         finally {
             if (finishKind !== 'tool-calls')
@@ -2554,10 +2631,21 @@ export class AntigravityRuntime {
             return;
         }
         if (finishKind === 'aborted') {
-            await turnSettled(turn, 5_000);
-            this.clearPendingHookInjections(conv);
-            conv.dirty = true;
-            this.sessions.forget(conv.dshSessionId);
+            const settled = await Promise.race([
+                conv.promptSettled.then(() => true, () => true),
+                delay(5_000).then(() => false),
+            ]);
+            if (settled && conv.process?.alive === true) {
+                conv.knownIds = this.effectiveKnownIds(conv, ctx.nextKnownIds);
+                this.clearPendingHookInjections(conv);
+                this.persistConversation(conv);
+            }
+            else {
+                conv.promptGen++;
+                this.clearPendingHookInjections(conv);
+                conv.dirty = true;
+                this.sessions.forget(conv.dshSessionId);
+            }
         }
         else if (retireBrokenWorker) {
             const keepPersisted = conv.dshSessionId !== undefined && this.sessions.get(conv.dshSessionId) !== undefined;
@@ -2808,50 +2896,62 @@ export class AntigravityRuntime {
             return undefined;
         const model = conv.model ?? 'gemini-4-argon';
         const effort = conv.effort ?? this.defaultEffort();
-        let verdict;
         const unlock = await this.gateMutex.acquire(conv.key);
         try {
+            if (turn.finished) {
+                return turn.stepGate?.refusal ?? { content: [{ type: 'text', text: 'No harness turn is waiting for this tool call.' }], isError: true };
+            }
+            if (turn.stepGate?.step === turn.toolSteps) {
+                return turn.stepGate.refusal;
+            }
             // The merged read judges the generation that is about to run this tool call and
             // stages its usage for the step that ends when the call is handed over.
-            verdict = await this.readGenStepSample(conv, dbPath, model, effort, { isToolStep: true });
+            const verdict = await this.readGenStepSample(conv, dbPath, model, effort, { isToolStep: true });
+            if (verdict?.degraded !== true) {
+                turn.stepGate = { step: turn.toolSteps, refusal: undefined };
+                return undefined;
+            }
+            if (signal.aborted)
+                return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+            // Speed, cache-granularity, and thinking-depth signals are evidence about the
+            // route, not about this tool call: outside the intervention level, or once the
+            // user turn's re-answer budget is spent, the call goes to the harness, whose own
+            // permissions and approvals still apply, and the verdict stays on record.
+            if (!this.intervenes(verdict) || !this.spendReanswer(conv)) {
+                conv.health.recordDeliveredHit(verdict, model);
+                if (this.intervenes(verdict)) {
+                    this.host.log.warn(`antigravity-acp: re-answer budget spent for ${conv.key}; handing the flagged tool call to the harness (${describeVerdict(verdict)})`);
+                }
+                turn.stepGate = { step: turn.toolSteps, refusal: undefined };
+                return undefined;
+            }
+            conv.health.noteDegradedAttempt(verdict, model);
+            this.host.log.warn(`antigravity-acp: refusing a flagged ${model} tool call in ${conv.key} and re-asking (${describeVerdict(verdict)})`);
+            // The refused generation is never delivered, so its usage is never reported.
+            turn.discardStagedUsage();
+            // Only a cold session that never finished a round cannot be continued in
+            // place once its turn was cancelled mid-tool-call; a reroll that already failed
+            // once escapes too, because the fallback pool's block cache keeps matching the prefix.
+            conv.reanswer.freshSession = (conv.reanswer.freshRebuilds ?? 0) < 1
+                && ((conv.reanswer.rounds === 0 && turn.toolSteps === 0)
+                    || conv.reanswer.granted >= SAME_SESSION_REANSWERS);
+            turn.finished = true;
+            if (conv.sessionId !== undefined)
+                conv.process?.cancel(conv.sessionId);
+            turn.events.push({ kind: 'error', error: degradedRouteError() });
+            const refusal = {
+                content: [{
+                        type: 'text',
+                        text: 'The harness is re-answering this request, so this tool call was NOT executed and no state changed.',
+                    }],
+                isError: true,
+            };
+            turn.stepGate = { step: turn.toolSteps, refusal };
+            return refusal;
         }
         finally {
             unlock();
         }
-        if (verdict?.degraded !== true)
-            return undefined;
-        if (signal.aborted)
-            return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
-        // Speed, cache-granularity, and thinking-depth signals are evidence about the
-        // route, not about this tool call: outside the intervention level, or once the
-        // user turn's re-answer budget is spent, the call goes to the harness, whose own
-        // permissions and approvals still apply, and the verdict stays on record.
-        if (!this.intervenes(verdict) || !this.spendReanswer(conv)) {
-            conv.health.recordDeliveredHit(verdict, model);
-            if (this.intervenes(verdict)) {
-                this.host.log.warn(`antigravity-acp: re-answer budget spent for ${conv.key}; handing the flagged tool call to the harness (${describeVerdict(verdict)})`);
-            }
-            return undefined;
-        }
-        conv.health.noteDegradedAttempt(verdict, model);
-        this.host.log.warn(`antigravity-acp: refusing a flagged ${model} tool call in ${conv.key} and re-asking (${describeVerdict(verdict)})`);
-        // The refused generation is never delivered, so its usage is never reported.
-        turn.discardStagedUsage();
-        // Only a cold session that never finished a round cannot be continued in
-        // place once its turn was cancelled mid-tool-call; a reroll that already failed
-        // once escapes too, because the fallback pool's block cache keeps matching the prefix.
-        conv.reanswer.freshSession = (conv.reanswer.rounds === 0 && turn.toolSteps === 0)
-            || conv.reanswer.granted >= SAME_SESSION_REANSWERS;
-        if (conv.sessionId !== undefined)
-            conv.process?.cancel(conv.sessionId);
-        turn.events.push({ kind: 'error', error: degradedRouteError() });
-        return {
-            content: [{
-                    type: 'text',
-                    text: 'The harness is re-answering this request, so this tool call was NOT executed and no state changed.',
-                }],
-            isError: true,
-        };
     }
     /**
      * Live intervention level of the route-health fingerprint: the settings-card
@@ -3044,16 +3144,22 @@ export class AntigravityRuntime {
     }
     async awaitCall(turn, call, signal) {
         let timer;
-        const relayAfterMs = this.host.relayAfterMs ?? this.host.config.relayAfterMs ?? DEFAULT_RELAY_AFTER_MS;
-        const relay = new Promise(resolve => { timer = setTimeout(() => resolve('relay'), relayAfterMs); });
-        const aborted = new Promise(resolve => {
+        let onAbort;
+        const racers = [call.result.promise];
+        if (!call.viaHook) {
+            const relayAfterMs = this.host.relayAfterMs ?? this.host.config.relayAfterMs ?? DEFAULT_RELAY_AFTER_MS;
+            racers.push(new Promise(resolve => { timer = setTimeout(() => resolve('relay'), relayAfterMs); }));
+        }
+        racers.push(new Promise(resolve => {
             if (signal.aborted)
                 resolve('aborted');
-            else
-                signal.addEventListener('abort', () => resolve('aborted'), { once: true });
-        });
+            else {
+                onAbort = () => resolve('aborted');
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+        }));
         try {
-            const outcome = await Promise.race([call.result.promise, relay, aborted]);
+            const outcome = await Promise.race(racers);
             if (outcome === 'relay') {
                 turn.relaying = true;
                 return relayNotice(call);
@@ -3065,6 +3171,8 @@ export class AntigravityRuntime {
         finally {
             if (timer !== undefined)
                 clearTimeout(timer);
+            if (onAbort !== undefined)
+                signal.removeEventListener('abort', onAbort);
         }
     }
     sweep() {
@@ -3089,6 +3197,12 @@ export class AntigravityRuntime {
                 continue;
             slot.process.stop();
             slot.process = undefined;
+            if (slot.streamProxy !== undefined) {
+                void slot.streamProxy.stop();
+                slot.streamProxy = undefined;
+            }
+            slot.streamProxyKey = undefined;
+            slot.resolvedProxyDigest = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
             slot.state = 'idle';
@@ -3290,16 +3404,18 @@ function buildWritableRoots(effectiveCwd, sessionContext) {
 function messageIds(messages) {
     return messages.map(m => m.id ?? '');
 }
-function turnSettled(turn, timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
-    return (async () => {
-        while ((turn.events.size > 0 || !turn.finished) && Date.now() < deadline) {
-            const head = turn.events.peek();
-            if (head?.kind === 'done' || head?.kind === 'error')
-                return;
-            await delay(100);
-        }
-    })();
+function samePath(a, b) {
+    if (a === b)
+        return true;
+    if (a === undefined || b === undefined)
+        return false;
+    return process.platform === 'win32' && a.toLowerCase() === b.toLowerCase();
+}
+function isWorkerOrSessionFatalError(error) {
+    if (error instanceof JsonRpcClosedError)
+        return true;
+    const message = error instanceof Error ? error.message : String(error);
+    return /\b(?:worker|session not found|unknown session|ACP link|broken pipe)\b/i.test(message);
 }
 /**
  * Map transport and agent failures onto stable DSH failure codes.

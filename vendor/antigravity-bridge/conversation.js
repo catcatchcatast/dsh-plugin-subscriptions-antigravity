@@ -324,6 +324,8 @@ export class AcpTurn {
     calls = new Map();
     /** DSH steps this turn has ended with `tool-calls`. */
     toolSteps = 0;
+    /** Per-step degraded-route gate verdict shared by parallel tool calls in the same model step. */
+    stepGate;
     /** Long-decode continuations sent in this turn. */
     continuations = 0;
     /** In-place continuations sent after `agy` aborted `session/prompt` on a denied native built-in tool call. */

@@ -157,6 +157,7 @@ export class QuotaReader {
     run;
     ttlMs;
     cached = new Map();
+    failed = new Map();
     inflight = new Map();
     /**
      * @param binary - resolves the official agy executable.
@@ -184,9 +185,14 @@ export class QuotaReader {
      * @returns the snapshot; failures resolve as `status: 'error'`.
      */
     async readFor(accountId, env, force = false) {
+        const now = Date.now();
         const hit = this.cached.get(accountId);
-        if (!force && hit !== undefined && Date.now() - hit.at < this.ttlMs)
+        if (!force && hit !== undefined && now - hit.at < this.ttlMs)
             return hit.snapshot;
+        const failHit = this.failed.get(accountId);
+        const failTtlMs = Math.min(30_000, this.ttlMs);
+        if (!force && failHit !== undefined && now - failHit.at < failTtlMs)
+            return failHit.snapshot;
         const running = this.inflight.get(accountId);
         if (!force && running !== undefined)
             return running;
@@ -200,6 +206,7 @@ export class QuotaReader {
     /** Forget every cached snapshot, for example after the account list changed. */
     clear() {
         this.cached.clear();
+        this.failed.clear();
     }
     async fetch(accountId, env) {
         try {
@@ -211,16 +218,19 @@ export class QuotaReader {
                 updatedAt: new Date().toISOString(),
                 groups: parseUsage(result.stdout),
             };
+            this.failed.delete(accountId);
             this.cached.set(accountId, { snapshot, at: Date.now() });
             return snapshot;
         }
         catch (error) {
-            return {
+            const snapshot = {
                 status: 'error',
                 updatedAt: new Date().toISOString(),
                 groups: this.cached.get(accountId)?.snapshot.groups ?? [],
                 error: error instanceof Error ? error.message : String(error),
             };
+            this.failed.set(accountId, { snapshot, at: Date.now() });
+            return snapshot;
         }
     }
 }

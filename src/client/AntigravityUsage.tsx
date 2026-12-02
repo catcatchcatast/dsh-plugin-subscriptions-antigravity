@@ -64,9 +64,13 @@ export function useBridgeQuotaPrefetch(rpc: Rpc | undefined) {
         const next = await callSubscriptionsAuth<AntigravityStatus>(owner, 'antigravityStatus', {}, signal)
         if (signal.aborted) return
         status = next
-        accounts = new Map(next.accounts.map(({ id }) => [id, accounts.get(id) ?? { loading: true }]))
+        accounts = new Map(next.accounts.map(({ id, enabled }) => {
+          const prev = accounts.get(id)
+          if (!enabled) return [id, { ...prev, loading: false }]
+          return [id, prev ?? { loading: true }]
+        }))
         setResult({ rpc: owner, status: next, accounts: new Map(accounts) })
-        await Promise.all(next.accounts.map(async ({ id }) => {
+        await Promise.all(next.accounts.filter(({ enabled }) => enabled).map(async ({ id }) => {
           try {
             const quota = await callSubscriptionsAuth<AntigravityQuota>(owner, 'antigravityQuota', { accountId: id }, signal)
             if (quota.status !== 'ok') throw new Error(quota.error ?? '')
@@ -156,7 +160,7 @@ function AntigravityAccountUsage({ rpc, account, t, mode, refreshable, detail, s
     </td></tr> : !account.enabled && <QuotaDetailNote>{t('antigravityAccountDisabled')}</QuotaDetailNote>}
     {loading && !quota && <QuotaDetailNote>{t('usageLoading')}</QuotaDetailNote>}
     {(error || account.error) && <QuotaDetailNote><p role="status">{t('usageError', { message: error || account.error })}</p></QuotaDetailNote>}
-    {(error !== undefined || (!loading && !quota?.groups.some(group => group.buckets.length))) && freshness
+    {(error !== undefined || (!loading && !quota?.groups.some(group => group.buckets.length) && (account.enabled || quota !== undefined))) && freshness
       && <QuotaDetailNote>{freshness}</QuotaDetailNote>}
     {quota?.groups.flatMap((group, groupIndex) => {
       const order = { short: 0, weekly: 1, other: 2 }

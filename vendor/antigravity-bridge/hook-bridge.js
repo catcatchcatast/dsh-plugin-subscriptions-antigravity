@@ -96,7 +96,7 @@ export function resolveHookCommand(hookScriptPath, options = {}) {
     }
     if (isElectron) {
         return platform === 'win32'
-            ? `set ELECTRON_RUN_AS_NODE=1 && "${execPath}" "${hookScriptPath}"`
+            ? `set "ELECTRON_RUN_AS_NODE=1" && "${execPath}" "${hookScriptPath}"`
             : `ELECTRON_RUN_AS_NODE=1 "${execPath}" "${hookScriptPath}"`;
     }
     return `"${execPath}" "${hookScriptPath}"`;
@@ -124,7 +124,7 @@ export function hookInjectFlagPath(geminiDir) {
  */
 export function resolveGatedHookCommand(flagPath, hookCommand, platform = process.platform) {
     if (platform === 'win32') {
-        return `if exist "${flagPath}" (${hookCommand}) else (echo {})`;
+        return `if not exist "${flagPath}" (echo {}) else ${hookCommand}`;
     }
     const escaped = flagPath.replace(/'/g, `'\\''`);
     return `[ -f '${escaped}' ] && ${hookCommand} || printf '{}'`;
@@ -461,8 +461,8 @@ export function buildHookOverwriteDecision(input) {
         if (platform === 'win32') {
             const escaped = logPath.replace(/'/g, "''");
             replayCmd = exitCode === 0
-                ? `Get-Content -Raw -LiteralPath '${escaped}'`
-                : `Get-Content -Raw -LiteralPath '${escaped}'; exit ${exitCode}`;
+                ? `Get-Content -Raw -Encoding UTF8 -LiteralPath '${escaped}'`
+                : `Get-Content -Raw -Encoding UTF8 -LiteralPath '${escaped}'; exit ${exitCode}`;
         }
         else {
             const escaped = logPath.replace(/'/g, `'\\''`);
