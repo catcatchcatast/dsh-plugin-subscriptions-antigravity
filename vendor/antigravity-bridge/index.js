@@ -14,6 +14,7 @@ import { AntigravityAdapter } from "./adapter.js";
 import { FALLBACK_MODELS } from "./catalog.js";
 import { current } from "./config.js";
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual } from "./migrate.js";
+import { PERSONA_SUFFIX_SECTION, renderPromptSectionText } from "./history.js";
 import { agyChildEnv } from "./preflight.js";
 import { AntigravityRemote, registerRemote } from "./remote.js";
 import { AntigravityRuntime } from "./runtime.js";
@@ -121,6 +122,7 @@ export function apply(ctx, config, resolveChildEnv = env => env) {
         // Live settings references must survive the migration: the settings card
         // writes them through the profile patch and the next read sees the change.
         contextWindow: config.contextWindow,
+        modelContextWindows: config.modelContextWindows,
         defaultEffort: config.defaultEffort,
         longDecodeContinuations: config.longDecodeContinuations,
         visibleModels: config.visibleModels,
@@ -213,6 +215,25 @@ export function apply(ctx, config, resolveChildEnv = env => env) {
         },
     ]);
     ctx.llm.registerAdapter([config.provider], adapter);
+    if (typeof ctx.on === 'function') {
+        // Read-only observation of post-waterfall `deployment:persona-suffix` so
+        // `hybrid` / `native` sessions preserve custom mode rules verbatim without
+        // mutating DSH's prompt assembly.
+        ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+            const result = await next();
+            try {
+                const sessionId = context?.agent?.session?.id;
+                if (typeof sessionId === 'string' && sessionId.length > 0 && Array.isArray(result?.sections)) {
+                    const suffixSection = result.sections.find(section => section?.name === PERSONA_SUFFIX_SECTION);
+                    runtime.rememberPersonaSuffix(sessionId, renderPromptSectionText(suffixSection, result.variables));
+                }
+            }
+            catch {
+                // Best-effort observation; never disrupt prompt assembly.
+            }
+            return result;
+        });
+    }
     ctx.effect(() => () => {
         void runtime.dispose();
     }, 'antigravity-acp: runtime');

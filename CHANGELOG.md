@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.9.14-local.24
+
+- Antigravity bridge（`vendor/antigravity-bridge/history.js` / `runtime.js` / `index.js`）在 `hybrid` / `native` 模式下保留 DSH `persona.suffix`（自定义模式附加规则，如进度汇报、Matt 工作流与委派约束）：
+  - 通过只读监听宿主 `system-prompt/assemble` 精确观测已插值的 `deployment:persona-suffix`（按会话有界缓存），并内置按 DSH 尾部锚点提取的独立回退解析，继续丢弃 DSH 内置壳层与工具样板；辅助用途（`compaction` / `session-title` / `title`）自动跳过；合并进 `<user_rules>` 并参与 `systemHash`，变更时自动干净重建会话，保留下划线工具名与路径不被 `cloakProse` 拆断。
+- Antigravity bridge（`vendor/antigravity-bridge/config.js` / `index.js` / `runtime.js`）新增按模型上下文上限配置 `modelContextWindows`（volatile），可单独收紧指定模型（如 `gemini-4-neon: 491520` 即 480K 窗口、80% ≈ 384K 自动压缩）并同步收缩冷回放字节预算 `replayHistoryBudgetBytes`，不影响同路由其他模型。
+- 新增隐藏自适应路由 `deepseek-auto`（`src/providers/deepseek-auto.ts` / `src/index.ts`）：不在模型下拉菜单展示，按 `deepseek-account`（账号）优先 → `deepseek-official`（API Key）回退顺序转发 `resolveModel` / `stream` / 图片定价与目标投影；仅在未输出任何正文前发生认证、未注册、限流或传输失败时无感切换，已吐字或中止时不中途拼接。
+- Preserve DSH `persona.suffix` custom-mode rules in `hybrid`/`native` Antigravity bridge via read-only `system-prompt/assemble` observation plus deterministic fallback extraction (skipping auxiliary compaction/title calls); add volatile per-model `modelContextWindows` overrides in `antigravity-bridge`; add hidden `deepseek-auto` adaptive route (`deepseek-account` first, falling back to `deepseek-official` before content emission) for compaction and internal calls.
+
 ## 0.9.14-local.23
 
 - Codex 订阅接入按账号隔离的 WebSocket 增量续传（`codex-websocket.ts` / `codex.ts` / `http.ts` / `call-audit.ts` / `index.ts`，不触碰任何 AGY 文件）：

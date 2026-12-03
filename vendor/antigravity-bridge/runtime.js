@@ -115,6 +115,8 @@ export class AntigravityRuntime {
     turnBudgets = new WeakMap();
     /** Bounded per-request recovery counter when a worker fails to mount DSH MCP tools; survives conversation eviction. */
     mcpRecoveries = new Map();
+    /** Bounded per-session `deployment:persona-suffix` text observed from DSH's `system-prompt/assemble` hook. */
+    personaSuffixes = new Map();
     sweeper;
     lastDbPruneAt = 0;
     lastTurn;
@@ -150,6 +152,35 @@ export class AntigravityRuntime {
         this.quota = new QuotaReader(() => resolveAgyBinary(this.host.config.command), host.runCommand, host.config.quotaTtlMs);
         this.sweeper = setInterval(() => this.sweep(), 60_000);
         this.sweeper.unref?.();
+    }
+    /**
+     * Record the latest rendered `deployment:persona-suffix` text observed from
+     * DSH's `system-prompt/assemble` hook for a session (`''` means authoritatively absent).
+     * @param sessionId - DSH session id.
+     * @param text - rendered persona suffix text.
+     */
+    rememberPersonaSuffix(sessionId, text) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0)
+            return;
+        const normalized = typeof text === 'string' ? text.trim() : '';
+        this.personaSuffixes.delete(sessionId);
+        this.personaSuffixes.set(sessionId, normalized);
+        if (this.personaSuffixes.size > 512) {
+            const oldest = this.personaSuffixes.keys().next().value;
+            if (oldest !== undefined)
+                this.personaSuffixes.delete(oldest);
+        }
+    }
+    /**
+     * Look up the authoritative `deployment:persona-suffix` text observed for a
+     * session, or `undefined` when no assembly has been observed yet.
+     * @param sessionId - DSH session id from `GenerateOptions`.
+     * @returns cached persona suffix text, or `undefined`.
+     */
+    personaSuffixFor(sessionId) {
+        if (typeof sessionId !== 'string' || sessionId.length === 0)
+            return undefined;
+        return this.personaSuffixes.get(sessionId);
     }
     /**
      * Record the binding of one conversation so a later process can resume it.
@@ -228,16 +259,28 @@ export class AntigravityRuntime {
         const windows = candidates.map(layout => layout.contextWindow > 0 ? Math.min(layout.contextWindow, fallback) : fallback);
         return Math.min(...windows);
     }
+    /** Configured per-model context window ceiling (0 = no per-model override). */
+    configuredModelContextWindow(model) {
+        const map = this.overrides.modelContextWindows ?? current(this.host.config.modelContextWindows);
+        if (map === null || map === undefined || typeof map !== 'object')
+            return 0;
+        const raw = map[model];
+        return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+    }
     baseContextWindow(model) {
         const window = this.contextWindow();
+        const modelOverride = this.configuredModelContextWindow(model);
         const discovered = this.catalog.maxTokensFor(model);
+        let effective = window;
         if (discovered !== undefined && discovered > 0)
-            return Math.min(window, discovered);
-        if (this.configuredContextWindow() > 0)
-            return window;
+            effective = Math.min(effective, discovered);
+        if (modelOverride > 0)
+            effective = Math.min(effective, modelOverride);
+        if (this.configuredContextWindow() > 0 || modelOverride > 0)
+            return effective;
         if (model.startsWith('gpt-oss'))
-            return GPT_OSS_CONTEXT_WINDOW;
-        return window;
+            return Math.min(effective, GPT_OSS_CONTEXT_WINDOW);
+        return effective;
     }
     /**
      * Effort one family will actually run at: the nearest offered effort, or the
@@ -1153,7 +1196,7 @@ export class AntigravityRuntime {
         let nativeReq;
         let preferredNativeCwd;
         if (isNativeFamily(desiredMode)) {
-            nativeReq = prepareNativeRequest(options);
+            nativeReq = prepareNativeRequest(options, this.personaSuffixFor(options.sessionId));
             systemText = nativeReq.rulesText;
             preparedMessages = nativeReq.messages;
             preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd);
@@ -1177,7 +1220,7 @@ export class AntigravityRuntime {
         if (engineMode !== desiredMode) {
             // Mode flipped while ensureSlotReady awaited; align prepared request to the running slot.
             if (isNativeFamily(engineMode)) {
-                nativeReq = prepareNativeRequest(options);
+                nativeReq = prepareNativeRequest(options, this.personaSuffixFor(options.sessionId));
                 systemText = nativeReq.rulesText;
                 preparedMessages = nativeReq.messages;
                 preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd);

@@ -132,6 +132,10 @@ import {
   isCopilotPermanentRefreshError,
   refreshCopilot,
 } from './providers/copilot.js'
+import {
+  DEEPSEEK_AUTO_PROVIDER,
+  DeepSeekAutoAdapter,
+} from './providers/deepseek-auto.js'
 import { createXSearchTool } from './tools/x-search.js'
 import { createImageGenerateTool } from './tools/image-generate.js'
 import { createVideoGenerateTool, videosDirectory } from './tools/video-generate.js'
@@ -1011,6 +1015,21 @@ export function apply(ctx: Context, config: Config): void {
         handles.set('copilot', register('copilot', copilotAdapter))
         break
       }
+    }
+  }
+
+  // Adaptive DeepSeek compaction/internal route: prefers `deepseek-account`
+  // (DeepSeek Account login) and falls back to `deepseek-official` (API Key)
+  // when unavailable or failing before emitting content. Hidden from the GUI
+  // model picker (`listModels()` returns `[]`).
+  if (typeof ctx.llm.listProviders === 'function' && !ctx.llm.listProviders().some(info => info.id === DEEPSEEK_AUTO_PROVIDER)) {
+    try {
+      ctx.llm.registerAdapter([DEEPSEEK_AUTO_PROVIDER], new DeepSeekAutoAdapter({
+        llm: ctx.llm,
+        onWarn,
+      }))
+    } catch (error) {
+      onWarn(`could not register ${DEEPSEEK_AUTO_PROVIDER} adapter: ${errorChain(error)}`)
     }
   }
 

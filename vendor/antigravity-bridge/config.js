@@ -53,6 +53,7 @@ export const Config = z.object({
     command: z.string().default(''),
     home: z.string().default(''),
     contextWindow: maybeVolatile(z.number().step(1).min(0).default(0)),
+    modelContextWindows: maybeVolatile(z.dict(z.number().step(1).min(0).max(1_048_576)).default({})),
     accounts: maybeVolatile(z.array(z.object({
         id: z.string().default(''),
         displayName: z.string().default(''),

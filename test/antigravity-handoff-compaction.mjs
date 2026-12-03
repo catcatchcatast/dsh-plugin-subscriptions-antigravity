@@ -15,8 +15,13 @@ import { AcpProcess } from '../vendor/antigravity-bridge/acp-process.js'
 import { AcpTurn } from '../vendor/antigravity-bridge/conversation.js'
 import {
   addBridgeSystemInstruction,
+  extractPersonaSuffix,
   LOCKED_REPLAY_BUDGET_BYTES,
+  nativeBridgeSystemPrompt,
+  PERSONA_SUFFIX_SECTION,
+  prepareNativeRequest,
   promptTextBytes,
+  renderPromptSectionText,
   replayBudgetBytesForWindow,
   replayPrompt,
   splitReplay,
@@ -899,4 +904,256 @@ test('DB cleanup: removeSessionDbFiles and pruneOrphanConversationDbs protect in
   // 4) Direct helper sanity check with empty keep set.
   const direct = pruneOrphanConversationDbs(home, new Set(['indexed-old', 'live-old', 'recent-unindexed', 'wal-active']), { now })
   assert.equal(direct.removed, 0)
+})
+
+test('persona.suffix preservation: prepareNativeRequest & nativeBridgeSystemPrompt keep DSH persona.suffix in hybrid/native mode without leaking host boilerplate', () => {
+  const personaSuffix = [
+    '## Progress communication',
+    '',
+    'Keep the user informed while working, without interrupting autonomous execution.',
+    '- For a task that requires tools, send a brief user-facing update before the first tool call.',
+    '',
+    '## Matt workflow and task ownership',
+    '',
+    'Follow the installed Matt workflow for the task. At phase boundaries, apply ~/.dsh/vendor/mattpocock-skills/skills/engineering/ask-matt/PHASE-BOUNDARIES.md in order, starting with Continue. Load a skill when its workflow calls for it; /ask-matt recommends a flow.',
+    '',
+    'Once delegation is justified, use the existing routed tools: delegate_implement for implementation, delegate_investigate for open-ended investigation, delegate_decide for architecture or high-stakes decisions.',
+    '',
+    'delegate_on_request is reserved for an explicit request from the human user to dispatch an Astra 6.2 subagent for the current task.',
+  ].join('\n')
+
+  const fullDshSystem = [
+    'You are an AI agent powered by DeepSeek Harness.',
+    'You are a coding agent powered by the gemini-4-neon model.',
+    'Tokens prefixed with @ are paths the user explicitly referenced.',
+    'Use the read tool — not shell commands like cat, sed, head, or tail — to inspect text files.',
+    'Prefer showing the primary results within your final response alongside a brief explanation.',
+    '# Structured Visual Presentation (`a2ui_render` & `a2ui_ask`)',
+    'Decide whether to render UI by the **information topology of your answer**.',
+    '## Fast-Path A2UI Express Micro-Grammar (1-step `a2ui_render`)',
+    'The runtime context names the DeepSeek Harness implementation checkout. Use this checkout only to inspect or extend DSH itself.',
+    'You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names.',
+    '## One-click host command card (`action_card`)\n- Use `action_card` ONLY when you want repeatable 1-click buttons.',
+    personaSuffix,
+  ].join('\n\n')
+
+  const agentRules = 'Always run unit tests before replying.'
+  const req = {
+    model: 'gemini-4-neon',
+    messages: [
+      { id: 's0', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: fullDshSystem }] },
+      { id: 'r0', role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: `<system-reminder>\n${agentRules}\n</system-reminder>` }] },
+      { id: 'c0', role: 'user', source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'working-directory:current', text: 'Current working directory: "D:\\\\work\\\\demo"' }] }, content: [{ type: 'text', text: 'Current working directory: "D:\\\\work\\\\demo"' }] },
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Check the build.' }] },
+    ],
+  }
+
+  // 1) Tier-2 fallback extraction preserves persona.suffix alongside AGENTS.md and drops all host/surface boilerplate.
+  const prepared = prepareNativeRequest(req)
+  assert.equal(prepared.personaSuffix, personaSuffix)
+  assert.equal(prepared.rulesText, `${agentRules}\n\n${personaSuffix}`)
+  assert.equal(prepared.messages.length, 1)
+  assert.equal(prepared.messages[0].id, 'u1')
+  assert.doesNotMatch(prepared.rulesText, /DeepSeek Harness Web GUI|action_card|a2ui_render|implementation checkout/)
+
+  // 2) nativeBridgeSystemPrompt preserves persona.suffix inside <user_rules> without duplicating, keeping tool identifiers & paths uncloaked.
+  const hybridPrompt = nativeBridgeSystemPrompt(prepared.rulesText, '', 'D:\\work\\demo', true)
+  const hybridPromptWithDupArg = nativeBridgeSystemPrompt(prepared.rulesText, '', 'D:\\work\\demo', true, personaSuffix)
+  assert.equal(hybridPromptWithDupArg, hybridPrompt, 'passing personaSuffix explicitly must not duplicate already-merged rules')
+  const uncloaked = hybridPrompt.replace(/\u200b/g, '')
+  assert.match(uncloaked, /<user_rules>[\s\S]*Always run unit tests before replying\.[\s\S]*## Progress communication[\s\S]*## Matt workflow and task ownership[\s\S]*<\/user_rules>/)
+  // Critical identifiers & paths must remain verbatim (no ZWSP injected inside them).
+  assert.ok(hybridPrompt.includes('delegate_implement'), 'snake_case routed tool names must not be split by cloakProse')
+  assert.ok(hybridPrompt.includes('delegate_on_request'), 'delegate_on_request must not be split by cloakProse')
+  assert.ok(hybridPrompt.includes('~/.dsh/vendor/mattpocock-skills/skills/engineering/ask-matt/PHASE-BOUNDARIES.md'), 'workflow file path must stay verbatim')
+  assert.ok(hybridPrompt.includes('/ask-matt'), 'slash command path must stay verbatim')
+
+  // 3) Tier-1 authoritative hint handles arbitrary custom suffix (even with an unknown plugin section before it) and empty hint suppresses extraction.
+  const customSuffix = '## 自定义模式规则\n严格按阶段汇报，先验证再修改。'
+  const systemWithUnknownPlugin = `${fullDshSystem.replace(personaSuffix, '## Unknown Future Plugin\nSome plugin instruction.')}\n\n${customSuffix}`
+  const withHint = prepareNativeRequest({
+    ...req,
+    messages: [
+      { id: 's0', role: 'system', content: [{ type: 'text', text: systemWithUnknownPlugin }] },
+      req.messages[3],
+    ],
+  }, customSuffix)
+  assert.equal(withHint.personaSuffix, customSuffix)
+  assert.equal(withHint.rulesText, customSuffix)
+  assert.doesNotMatch(withHint.rulesText, /Unknown Future Plugin/)
+
+  const withEmptyHint = prepareNativeRequest({
+    ...req,
+    messages: [
+      { id: 's0', role: 'system', content: [{ type: 'text', text: systemWithUnknownPlugin }] },
+      req.messages[3],
+    ],
+  }, '')
+  assert.equal(withEmptyHint.personaSuffix, '')
+  assert.equal(withEmptyHint.rulesText, '')
+
+  // 4) In-history system prompt updates use the latest non-empty system message.
+  const updatedSuffix = '## Updated Mode Rules\nOnly run read-only checks.'
+  const inHistoryUpdated = prepareNativeRequest({
+    messages: [
+      { id: 's0', role: 'system', content: [{ type: 'text', text: fullDshSystem }] },
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
+      { id: 's1', role: 'system', content: [{ type: 'text', text: fullDshSystem.replace(personaSuffix, updatedSuffix) }] },
+      { id: 'u2', role: 'user', content: [{ type: 'text', text: 'second' }] },
+    ],
+  })
+  assert.equal(inHistoryUpdated.personaSuffix, updatedSuffix)
+
+  // 5) Auxiliary purposes (compaction / title) do not inject persona.suffix.
+  assert.equal(extractPersonaSuffix({ ...req, purpose: 'compaction' }, personaSuffix), '')
+  assert.equal(extractPersonaSuffix({ ...req, purpose: 'session-title' }, personaSuffix), '')
+
+  // 6) renderPromptSectionText interpolates {{var}} single-pass and respects interpolate: false.
+  assert.equal(PERSONA_SUFFIX_SECTION, 'deployment:persona-suffix')
+  assert.equal(
+    renderPromptSectionText({ name: PERSONA_SUFFIX_SECTION, text: 'Dir: {{cwd}}, model: {{model}}' }, { cwd: 'D:\\repo', model: 'gemini-4-neon' }),
+    'Dir: D:\\repo, model: gemini-4-neon',
+  )
+  assert.equal(
+    renderPromptSectionText({ name: PERSONA_SUFFIX_SECTION, text: 'Literal {{cwd}}', interpolate: false }, { cwd: 'D:\\repo' }),
+    'Literal {{cwd}}',
+  )
+})
+
+test('persona.suffix preservation: AntigravityRuntime hybrid session/new delivers persona.suffix and rebuilds when it changes', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-persona-suffix-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  const seenAppends = []
+  let sessionCounter = 0
+  const spawnAcp = () => {
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const lines = createInterface({ input: stdin })
+    lines.on('line', (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n')
+      } else if (msg.method === 'session/new') {
+        sessionCounter++
+        seenAppends.push(msg.params?._meta?.antigravity?.systemPrompt?.append ?? '')
+        stdout.write(JSON.stringify({
+          jsonrpc: '2.0', id: msg.id,
+          result: {
+            sessionId: `sess-persona-${sessionCounter}`,
+            configOptions: [
+              { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+              { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'high', name: 'High' }] },
+            ],
+          },
+        }) + '\n')
+      } else if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId
+        stdout.write(JSON.stringify({
+          jsonrpc: '2.0', method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } } },
+        }) + '\n')
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n')
+      } else if (msg.method === 'session/close') {
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n')
+      }
+    })
+    return {
+      stdin,
+      stdout,
+      exited: new Promise(() => {}),
+      terminate: () => { lines.close(); stdin.destroy(); stdout.end() },
+      stderrTail: () => '',
+    }
+  }
+
+  const runtime = makeRuntime(home, {
+    config: { engineMode: 'hybrid', coldSwitchSettleMs: 0 },
+    spawnAcp,
+  })
+  t.after(() => runtime.dispose())
+
+  const runTurn = async (messages) => {
+    const chunks = []
+    for await (const chunk of runtime.stream({
+      provider: 'antigravity',
+      model: 'gemini-4-neon',
+      sessionId: 'dsh-persona-test',
+      messages,
+      tools: [],
+    })) {
+      chunks.push(chunk)
+    }
+    return chunks
+  }
+
+  const suffixV1 = '## Matt workflow and task ownership\nUse delegate_implement for bounded implementation.'
+  const baseSys = 'You are an AI agent powered by DeepSeek Harness.\n\nYou are interacting with the user through the DeepSeek Harness Web GUI.'
+  runtime.rememberPersonaSuffix('dsh-persona-test', suffixV1)
+  await runTurn([
+    { id: 's0', role: 'system', content: [{ type: 'text', text: `${baseSys}\n\n${suffixV1}` }] },
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'First turn' }] },
+  ])
+  assert.equal(seenAppends.length, 1)
+  assert.match(seenAppends[0].replace(/\u200b/g, ''), /Matt workflow and task ownership/)
+  assert.ok(seenAppends[0].includes('delegate_implement'))
+  assert.doesNotMatch(seenAppends[0].replace(/\u200b/g, ''), /DeepSeek Harness Web GUI/)
+
+  // Same persona.suffix -> reuses warm session (no second session/new).
+  await runTurn([
+    { id: 's0', role: 'system', content: [{ type: 'text', text: `${baseSys}\n\n${suffixV1}` }] },
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'First turn' }] },
+    { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity' }, content: [{ type: 'text', text: 'Done.' }] },
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: 'Second turn' }] },
+  ])
+  assert.equal(seenAppends.length, 1, 'unchanged persona.suffix must keep warm ACP session')
+
+  // Updated persona.suffix -> systemHash changes and session rebuilds cleanly with the new rules.
+  const suffixV2 = '## Progress communication\nSend concise updates every phase.'
+  runtime.rememberPersonaSuffix('dsh-persona-test', suffixV2)
+  await runTurn([
+    { id: 's0', role: 'system', content: [{ type: 'text', text: `${baseSys}\n\n${suffixV2}` }] },
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'First turn' }] },
+    { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity' }, content: [{ type: 'text', text: 'Done.' }] },
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: 'Third turn' }] },
+  ])
+  assert.equal(seenAppends.length, 2, 'changed persona.suffix must rebuild ACP session with updated rules')
+  assert.match(seenAppends[1].replace(/\u200b/g, ''), /Progress communication/)
+  assert.doesNotMatch(seenAppends[1].replace(/\u200b/g, ''), /Matt workflow/)
+})
+
+test('modelContextWindows: narrows only targeted model (e.g. gemini-4-neon=480K) and scales replayHistoryBudgetBytes', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-model-ctx-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  mkdirSync(join(home, 'agy'), { recursive: true })
+  writeFileSync(join(home, 'agy', 'settings.json'), JSON.stringify({ contextWindow: '512K' }), 'utf8')
+
+  const runtime = makeRuntime(home, {
+    config: {
+      contextWindow: 0,
+      modelContextWindows: { 'gemini-4-neon': 491_520 },
+    },
+  })
+  t.after(() => runtime.dispose())
+
+  // Neon is narrowed to 480K (491,520), while Argon & Claude remain 1M.
+  assert.equal(runtime.contextWindowFor('gemini-4-neon'), 491_520)
+  assert.equal(runtime.contextWindowFor('gemini-4-argon'), 1_048_576)
+  assert.equal(runtime.contextWindowFor('claude-opus-5-5'), 1_048_576)
+
+  // Replay history budget uses min(480K, agy 512K) = 480K for Neon, vs 512K for Argon.
+  const slot = { layout: { id: 'default', geminiDir: home }, preflight: { unlock: { status: 'unlocked' } } }
+  assert.equal(runtime.replayHistoryBudgetBytes(slot, 'gemini-4-neon'), replayBudgetBytesForWindow(491_520))
+  assert.equal(runtime.replayHistoryBudgetBytes(slot, 'gemini-4-argon'), replayBudgetBytesForWindow(524_288))
+
+  // Account-level ceiling still narrows further when smaller.
+  const narrowedRuntime = makeRuntime(home, {
+    config: {
+      contextWindow: 0,
+      modelContextWindows: { 'gemini-4-neon': 491_520 },
+      accounts: [{ id: 'default', displayName: '', home: '', enabled: true, env: {}, contextWindow: 262_144, system: true, visibleModels: [], priority: 1, weight: 1 }],
+    },
+  })
+  t.after(() => narrowedRuntime.dispose())
+  assert.equal(narrowedRuntime.contextWindowFor('gemini-4-neon'), 262_144)
 })

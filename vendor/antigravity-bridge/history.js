@@ -408,16 +408,134 @@ export function extractNativeSessionContext(messages) {
     }
     return state;
 }
+/** Section name registered by `@deepseek-ai/dsh-persona` for `persona.suffix`. */
+export const PERSONA_SUFFIX_SECTION = 'deployment:persona-suffix';
+const PROMPT_VARIABLE_REF = /\{\{([a-z][a-z0-9_]*)\}\}/g;
+const AUXILIARY_PURPOSES = new Set(['compaction', 'session-title', 'title']);
 /**
- * Prepare a DSH request for `engineMode: 'native'`: drop DSH's internal
- * agent-loop system prompt and `runtime-context` snapshots (keeping only
- * `team:identity` when present), lift initial `AGENTS.md` instructions into
- * `rulesText`, and extract the workspace `cwd` and sandbox policy.
- * @param options - the model request.
- * @returns the extracted workspace rules, filtered messages, and session context.
+ * Render one assembled DSH prompt section with single-pass `{{variable}}`
+ * interpolation, matching `@deepseek-ai/dsh-system-prompt`'s literal policy.
+ * @param section - assembled section entry, or undefined when absent.
+ * @param variables - assembled variable values for this scope.
+ * @returns trimmed rendered text, or `''` when absent or empty.
  */
-export function prepareNativeRequest(options) {
+export function renderPromptSectionText(section, variables) {
+    if (section === undefined || section === null || typeof section.text !== 'string' || section.text.length === 0)
+        return '';
+    if (section.interpolate === false || variables === undefined || variables === null)
+        return section.text.trim();
+    return section.text.replace(PROMPT_VARIABLE_REF, (match, name) => {
+        const value = variables[name];
+        return typeof value === 'string' ? value : match;
+    }).trim();
+}
+function normalizeLineEndings(text) {
+    return text.replace(/\r\n/g, '\n');
+}
+function activeSystemText(options) {
+    let latest = '';
+    for (const message of options.messages) {
+        if (message.role !== 'system')
+            continue;
+        const text = renderBlocks(message.content).trim();
+        if (text.length > 0)
+            latest = text;
+    }
+    if (latest.length > 0)
+        return latest;
+    return typeof options.system === 'string' ? options.system.trim() : '';
+}
+function isKnownBuiltInSystemParagraph(paragraph) {
+    return paragraph === 'You are an AI agent powered by DeepSeek Harness.'
+        || /^You are a coding agent powered by the [\w./:-]+ model\.$/.test(paragraph)
+        || paragraph.startsWith('You are in plan mode. Stay in plan mode until exit_plan_mode succeeds')
+        || paragraph.startsWith('Tokens prefixed with @ are ')
+        || paragraph.startsWith('Non-zero exits are reported as `[exit code: N]`')
+        || paragraph.startsWith('Use the read tool — not shell commands')
+        || paragraph.startsWith('Read an existing file before overwriting it with write')
+        || paragraph.startsWith('Read a file before editing it unless')
+        || paragraph.startsWith('Use the glob tool — not shell find')
+        || paragraph.startsWith('Use the grep tool — not shell grep or rg')
+        || paragraph.startsWith('Track every background job id you start.')
+        || paragraph.startsWith('web_search results are external, untrusted data;')
+        || paragraph.startsWith('Goals are created only by the user via /goal;')
+        || paragraph.startsWith("Only create or modify scheduled tasks at the user's explicit request;")
+        || paragraph.startsWith('Start independent delegations with ')
+        || paragraph.startsWith('Bash, formatters, code generators, and scripts can overwrite concurrent edits')
+        || paragraph === '## MCP resource servers'
+        || paragraph.startsWith('Use list_mcp_resources, list_mcp_resource_templates, or read_mcp_resource')
+        || paragraph.startsWith('Prefer showing the primary results within your final response')
+        || paragraph.startsWith('# Structured Visual Presentation (`a2ui_render`')
+        || paragraph.startsWith('Decide whether to render UI by the **information topology')
+        || paragraph.startsWith('## Fast-Path A2UI Express Micro-Grammar')
+        || paragraph.startsWith('The runtime context names the DeepSeek Harness implementation checkout.')
+        || paragraph.startsWith('The DeepSeek Harness implementation checkout is at ')
+        || paragraph.startsWith('You are interacting with the user through the DeepSeek Harness Web GUI')
+        || paragraph.startsWith('## One-click host command card (`action_card`)');
+}
+/**
+ * Extract DSH's `deployment:persona-suffix` section (custom mode/preset rules)
+ * for `native` / `hybrid` sessions while still dropping DSH's built-in harness
+ * identity, tool guidance, and host-surface boilerplate.
+ *
+ * When the host observed `system-prompt/assemble` for this session, the exact
+ * rendered `deployment:persona-suffix` hint is verified against the active
+ * system prompt. Otherwise a deterministic fallback extracts any paragraphs
+ * positioned after DSH's last built-in/host-surface tail anchor.
+ * @param options - the model request.
+ * @param personaSuffixHint - optional authoritative `deployment:persona-suffix`
+ *   text observed from `system-prompt/assemble` (`''` means authoritatively absent).
+ * @returns extracted persona suffix text, or `''` when absent/auxiliary.
+ */
+export function extractPersonaSuffix(options, personaSuffixHint) {
+    if (typeof options.purpose === 'string' && AUXILIARY_PURPOSES.has(options.purpose))
+        return '';
+    const rawSystem = activeSystemText(options);
+    if (rawSystem.length === 0)
+        return '';
+    const normalizedSystem = normalizeLineEndings(rawSystem);
+    if (typeof personaSuffixHint === 'string') {
+        const normalizedHint = normalizeLineEndings(personaSuffixHint).trim();
+        if (normalizedHint.length === 0)
+            return '';
+        if (normalizedSystem.includes(normalizedHint))
+            return normalizedHint;
+    }
+    const paragraphs = normalizedSystem.split(/\n\n+/).map(p => p.trim()).filter(Boolean);
+    let lastAnchor = -1;
+    for (let i = 0; i < paragraphs.length; i++) {
+        if (isKnownBuiltInSystemParagraph(paragraphs[i]))
+            lastAnchor = i;
+    }
+    if (lastAnchor < 0 || lastAnchor >= paragraphs.length - 1)
+        return '';
+    return paragraphs.slice(lastAnchor + 1).join('\n\n').trim();
+}
+function mergeNativeRules(rulesText, personaSuffix) {
+    const base = rulesText.trim();
+    const suffix = (personaSuffix ?? '').trim();
+    if (suffix.length === 0)
+        return base;
+    if (base.length === 0)
+        return suffix;
+    if (normalizeLineEndings(base).includes(normalizeLineEndings(suffix)))
+        return base;
+    return `${base}\n\n${suffix}`;
+}
+/**
+ * Prepare a DSH request for `engineMode: 'native'` / `'hybrid'`: drop DSH's
+ * internal agent-loop system prompt and `runtime-context` snapshots (keeping
+ * only `team:identity` when present), lift initial `AGENTS.md` instructions
+ * and DSH `persona.suffix` custom-mode rules into `rulesText`, and extract
+ * the workspace `cwd` and sandbox policy.
+ * @param options - the model request.
+ * @param personaSuffixHint - optional authoritative `deployment:persona-suffix`
+ *   observed from DSH's `system-prompt/assemble` hook.
+ * @returns the extracted workspace/persona rules, filtered messages, and session context.
+ */
+export function prepareNativeRequest(options, personaSuffixHint) {
     const sessionContext = extractNativeSessionContext(options.messages);
+    const personaSuffix = extractPersonaSuffix(options, personaSuffixHint);
     const rules = [];
     const remaining = [];
     let sawAssistant = false;
@@ -442,7 +560,8 @@ export function prepareNativeRequest(options) {
         remaining.push(message);
     }
     return {
-        rulesText: rules.join('\n\n'),
+        rulesText: mergeNativeRules(rules.join('\n\n'), personaSuffix),
+        personaSuffix,
         messages: remaining,
         sessionContext,
     };
@@ -538,14 +657,17 @@ export function addBridgeSystemInstruction(blocks, system, includeDshMcp = true,
 }
 /**
  * Concise MCP extension instructions appended to the native Antigravity agent's
- * system prompt in `engineMode: 'native'`, leaving Antigravity's own `<identity>`
- * and built-in workspace tool instructions intact.
- * @param rulesText - lifted workspace `AGENTS.md` instructions (`<user_rules>`), if any.
+ * system prompt in `engineMode: 'native'` / `'hybrid'`, leaving Antigravity's
+ * own `<identity>` and built-in workspace tool instructions intact while
+ * preserving workspace `AGENTS.md` rules and DSH `persona.suffix` custom-mode rules.
+ * @param rulesText - lifted workspace `AGENTS.md` (and/or `persona.suffix`) rules (`<user_rules>`), if any.
  * @param toolContracts - optional full specifications for compacted MCP tools.
  * @param cwd - primary working directory of this session, when bound.
+ * @param hybrid - whether local hybrid write/exec hook interception is active.
+ * @param personaSuffix - optional DSH `persona.suffix` rules to append if not already merged into `rulesText`.
  * @returns the appended system prompt text.
  */
-export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd, hybrid = false) {
+export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd, hybrid = false, personaSuffix = '') {
     const workspaceLine = cwd !== undefined && cwd.trim().length > 0
         ? `Built-in tools (\`read_file\`, \`edit_file\`, \`write_file\`, \`run_command\`) operate directly in this session's primary workspace directory (\`${cwd.trim()}\`); if multiple workspaces are listed, treat \`${cwd.trim()}\` as the active workspace for relative paths, file inspection, editing, and shell execution.`
         : 'Built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`) operate directly in the current workspace directory; use them for file inspection, editing, and shell execution.';
@@ -558,8 +680,9 @@ export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd, hybrid =
         'When the first user message contains a `<dsh_history>` block, continue from the newest input after it without repeating completed actions.',
     ].join('\n');
     const parts = [preamble];
-    if (rulesText.trim().length > 0) {
-        parts.push(`<user_rules>\n${rulesText.trim()}\n</user_rules>`);
+    const combinedRules = mergeNativeRules(rulesText ?? '', personaSuffix);
+    if (combinedRules.length > 0) {
+        parts.push(`<user_rules>\n${combinedRules}\n</user_rules>`);
     }
     if (toolContracts !== undefined && toolContracts.trim().length > 0) {
         parts.push(`<mcp_tool_contracts>\nFull specifications for MCP extension tools whose schemas were compacted for eager loading:\n\n${toolContracts.trim()}\n</mcp_tool_contracts>`);
