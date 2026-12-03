@@ -226,6 +226,7 @@ export interface ResponsesStreamEvent {
     content?: Array<{ type?: string; text?: string }>
   }
   response?: {
+    id?: string
     status?: string
     output?: NonNullable<ResponsesStreamEvent['item']>[]
     usage?: ResponsesUsage

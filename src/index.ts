@@ -159,8 +159,8 @@ export { withTimeout } from './providers/common.js'
 export interface Config {
   /** Codex /models client_version override; does not change account entitlements. */
   codexClientVersion?: string
-  /** Codex HTTP request compression; opt in explicitly, default none. */
-  codex?: { requestCompression?: 'none' | 'zstd' }
+  /** Codex HTTP request compression and transport mode (default: auto WebSocket incremental with HTTP fallback). */
+  codex?: { requestCompression?: 'none' | 'zstd'; transport?: 'auto' | 'http' }
   /** Provider routes to register; defaults to every supported provider. */
   providers?: ProviderId[]
   /** Maximum provider idle time while one stream read is outstanding (default five minutes). */
@@ -228,7 +228,10 @@ const poolMemberSchema: z<PoolMemberRef> = z.object({
 export const Config: z<Config> = z.object({
   providers: z.array(providerIdSchema).default(['codex', 'claude', 'grok', 'copilot']),
   codexClientVersion: z.string(),
-  codex: z.object({ requestCompression: z.union(['none', 'zstd']).default('none') }),
+  codex: z.object({
+    requestCompression: z.union(['none', 'zstd']).default('none'),
+    transport: z.union(['auto', 'http']).default('auto'),
+  }),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
   claudeDeferTools: z.array(z.string()).default([]),
@@ -780,6 +783,7 @@ export function apply(ctx: Context, config: Config): void {
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
     if (provider === 'copilot') copilotAdapter?.clearReplayState()
+    if (provider === 'codex') codexAdapter?.clearWebSocketState(account)
     adapters.get(provider)?.clearAccountCatalog(account)
     poolHealth?.clear(provider, account)
     poolUsage?.invalidate(provider, account)
@@ -870,6 +874,7 @@ export function apply(ctx: Context, config: Config): void {
           resolveClientVersion: () => codexVersion.resolve(),
           models: catalog.codex,
           requestCompression: config.codex?.requestCompression ?? 'none',
+          transport: config.codex?.transport ?? 'auto',
           streamIdleTimeoutMs,
           rateLimit,
           tokens,
@@ -892,6 +897,7 @@ export function apply(ctx: Context, config: Config): void {
             && adapter.supportsFastTier(model),
         })
         codexAdapter = adapter
+        ctx.effect(() => () => { adapter.dispose() }, 'dsh-plugin-subscriptions: codex websocket pool')
         adapters.set('codex', adapter)
         handles.set('codex', register('codex', adapter))
         break

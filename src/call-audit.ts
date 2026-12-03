@@ -23,6 +23,9 @@ export interface RequestBodyStats {
   result: 'disabled' | 'compressed' | 'fallback'
   codec?: 'zstd-frames64k-v1' | 'zstd-single64k-l1-v1'
   frames?: number
+  transport?: 'http' | 'websocket'
+  incremental?: boolean
+  fullPlainBytes?: number
 }
 
 export interface CallAuditRecord {
@@ -144,6 +147,67 @@ async function end(scope: Scope, outcome: NonNullable<CallAuditRecord['outcome']
   delete scope.current
   await scope.store.append({ ...record, event: 'end', endedAt: Date.now(), outcome, served: scope.served, ...(Object.keys(scope.usage).length ? { usage: scope.usage } : {}) })
 }
+function cloneRequestBodyStats(requestBody: RequestBodyStats): RequestBodyStats {
+  return {
+    plainBytes: requestBody.plainBytes,
+    wireBytes: requestBody.wireBytes,
+    encoding: requestBody.encoding,
+    compressionMs: requestBody.compressionMs,
+    result: requestBody.result,
+    ...requestBody.codec === undefined ? {} : { codec: requestBody.codec },
+    ...requestBody.frames === undefined ? {} : { frames: requestBody.frames },
+    ...requestBody.transport === undefined ? {} : { transport: requestBody.transport },
+    ...requestBody.incremental === undefined ? {} : { incremental: requestBody.incremental },
+    ...requestBody.fullPlainBytes === undefined ? {} : { fullPlainBytes: requestBody.fullPlainBytes },
+  }
+}
+
+/** Handle returned by {@link auditGenerationTransportStart} for non-fetch transports (e.g. WebSocket). */
+export interface GenerationTransportAudit {
+  setStatus(status: number): void
+  setRequestId(requestId: string): void
+  finish(outcome: NonNullable<CallAuditRecord['outcome']>): Promise<void>
+}
+
+/**
+ * Record the `start` event for a non-fetch generation dispatch (e.g. Codex WebSocket)
+ * BEFORE any wire frame is transmitted so audit persistence failures reject before dispatch.
+ */
+export async function auditGenerationTransportStart(
+  requestBody?: RequestBodyStats,
+): Promise<GenerationTransportAudit | undefined> {
+  const scope = calls.getStore()
+  if (!scope) return undefined
+  const route = (scope.options as RoutedOptions)[routeKey] ?? { provider: scope.options.provider, model: scope.options.model }
+  const record: CallAuditRecord = {
+    event: 'start',
+    callId: randomUUID(),
+    provider: scope.provider,
+    account: await scope.identity(),
+    model: scope.options.model,
+    routeProvider: route.provider,
+    routeModel: route.model,
+    ...(scope.options.sessionId ? { sessionId: scope.options.sessionId } : {}),
+    startedAt: Date.now(),
+    ...requestBody === undefined ? {} : { requestBody: cloneRequestBodyStats(requestBody) },
+  }
+  await scope.store.append(record)
+  scope.current = record
+  scope.served = false
+  scope.usage = {}
+  return {
+    setStatus(status: number): void {
+      record.status = status
+    },
+    setRequestId(requestId: string): void {
+      if (requestId && /^[\w.:-]{1,200}$/.test(requestId)) record.requestId = requestId
+    },
+    async finish(outcome: NonNullable<CallAuditRecord['outcome']>): Promise<void> {
+      if (scope.current === record) await end(scope, outcome)
+    },
+  }
+}
+
 /** Only generation fetch call sites use this helper; preparation and discovery never count. */
 export async function auditGenerationFetch(dispatch: () => Promise<Response>, signal?: AbortSignal, requestBody?: RequestBodyStats): Promise<Response> {
   const scope = calls.getStore()
@@ -153,12 +217,7 @@ export async function auditGenerationFetch(dispatch: () => Promise<Response>, si
     event: 'start', callId: randomUUID(), provider: scope.provider, account: await scope.identity(),
     model: scope.options.model, routeProvider: route.provider, routeModel: route.model,
     ...(scope.options.sessionId ? { sessionId: scope.options.sessionId } : {}), startedAt: Date.now(),
-    ...requestBody === undefined ? {} : { requestBody: {
-      plainBytes: requestBody.plainBytes, wireBytes: requestBody.wireBytes, encoding: requestBody.encoding,
-      compressionMs: requestBody.compressionMs, result: requestBody.result,
-      ...requestBody.codec === undefined ? {} : { codec: requestBody.codec },
-      ...requestBody.frames === undefined ? {} : { frames: requestBody.frames },
-    } },
+    ...requestBody === undefined ? {} : { requestBody: cloneRequestBodyStats(requestBody) },
   }
   await scope.store.append(record)
   scope.current = record

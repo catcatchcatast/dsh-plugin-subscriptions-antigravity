@@ -1,8 +1,20 @@
 // 变更追溯：CHG-20261124-upstream-0914-b8023110；记录：.codex/doc/change-history/CHG-20261124-upstream-0914-b8023110.md
 // 变更追溯：Codex无损HTTP压缩；记录：.codex/doc/change-history/CHG-20261103-transport-zstd-b8023110.md
 // 变更追溯：实际调用审计与会话账号归属；见 .codex/doc/change-history/CHG-20261103-143200-subscription-account-audit-b8023110.md
-import { auditGenerationFetch } from '../call-audit.js'
+import { auditGenerationFetch, auditGenerationTransportStart } from '../call-audit.js'
 import { codexHttpBody, type CodexRequestCompression } from './codex-request-compression.js'
+import {
+  buildNextCodexContinuation,
+  CODEX_WS_BETA_HEADER,
+  CODEX_WS_URL,
+  CodexWebSocketFallbackError,
+  CodexWebSocketPool,
+  CodexWebSocketPreviousResponseError,
+  prepareCodexWebSocketRequest,
+  streamCodexWebSocket,
+  type CodexTransportMode,
+  type CodexWebSocketFactory,
+} from './codex-websocket.js'
 /**
  * ChatGPT/Codex subscription provider: OAuth against auth.openai.com with the
  * Codex CLI client id, and streaming against the ChatGPT backend Responses
@@ -56,7 +68,7 @@ import type {
   ProviderUsage,
   UsageWindow,
 } from './common.js'
-import { proxiedFetch } from '../http.js'
+import { proxiedFetch, proxiedWebSocketOptions } from '../http.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
   DEFAULT_RETRY,
@@ -634,6 +646,19 @@ export async function fetchCodexModels(
 export interface CodexAdapterOptions {
   /** Opt-in HTTP request encoding; does not change JSON content or response transport. */
   requestCompression?: CodexRequestCompression
+  /**
+   * Codex generation transport: `'auto'` uses account-isolated WebSocket
+   * `previous_response_id` incremental continuation with transparent fallback to
+   * HTTP+Zstd; `'http'` forces stateless HTTP SSE (default when omitted so
+   * fetch-only unit tests remain deterministic).
+   */
+  transport?: CodexTransportMode
+  /** Optional shared/custom WebSocket pool (for tests or custom lifecycles). */
+  wsPool?: CodexWebSocketPool
+  /** Optional custom WebSocket URL (defaults to {@link CODEX_WS_URL}). */
+  wsUrl?: string
+  /** Optional custom WebSocket factory (for offline tests). */
+  webSocketFactory?: CodexWebSocketFactory
   /** Catalog compatibility version; defaults to the verified stable CLI version. */
   clientVersion?: string
   /** Automatic lookup used only when no explicit compatibility version is set. */
@@ -830,6 +855,7 @@ export function projectCodexMessages(messages: readonly Message[]): Message[] {
 /** Codex wire adapter: one instance serves the `codex` provider route. */
 export class CodexAdapter extends LlmAdapter {
   private readonly catalog: ModelCatalogCache
+  private readonly wsPool: CodexWebSocketPool
   /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
   private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
   private accountCatalogsInvalidated = false
@@ -841,6 +867,19 @@ export class CodexAdapter extends LlmAdapter {
     super()
     codexClientVersion(options.clientVersion)
     this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
+    this.wsPool = options.wsPool ?? new CodexWebSocketPool(
+      options.webSocketFactory === undefined ? {} : { createSocket: options.webSocketFactory },
+    )
+  }
+
+  /** Drop cached WebSockets for one account (or all accounts when omitted). */
+  clearWebSocketState(account?: string): void {
+    this.wsPool.clearAccount(account)
+  }
+
+  /** Close every cached WebSocket and clear idle timers (plugin dispose/HMR). */
+  dispose(): void {
+    this.wsPool.dispose()
   }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
@@ -852,6 +891,7 @@ export class CodexAdapter extends LlmAdapter {
 
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
   clearAccountCatalog(account?: string): void {
+    this.wsPool.clearAccount(account)
     if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
     else this.invalidatedAccounts.add(account)
     // invalidate() also drops the persisted snapshot, so a logged-out account
@@ -1120,15 +1160,146 @@ export class CodexAdapter extends LlmAdapter {
     return this.streamCore(options, account)
   }
 
+  private async resolveCanonicalAccountKey(account: string | undefined, session: CodexSession): Promise<string> {
+    const requested = account ?? await this.options.tokens.defaultAccount()
+    if (requested !== undefined) return this.options.tokens.resolveAccount(requested)
+    return session.accountId
+  }
+
+  private async buildRequestBody(options: GenerateOptions, signal: AbortSignal): Promise<Record<string, unknown>> {
+    const messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal)
+    const fast = this.options.speedFor !== undefined
+      && await this.options.speedFor(options.sessionId, options.model)
+    return codexRequestBody(options, toResponsesInput(messages, options.system), fast)
+  }
+
+  private async *streamViaWebSocket(
+    options: GenerateOptions,
+    accountKey: string,
+    session: CodexSession,
+    fullBody: Record<string, unknown>,
+    watchdog: ReturnType<typeof idleWatchdog>,
+  ): AsyncGenerator<StreamChunk> {
+    const wsUrl = this.options.wsUrl ?? CODEX_WS_URL
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      watchdog.signal.throwIfAborted()
+      const proxy = await proxiedWebSocketOptions(wsUrl)
+      const acquired = await this.wsPool.acquire({
+        url: wsUrl,
+        accountKey,
+        ...(options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) }),
+        accountId: session.accountId,
+        accessToken: session.accessToken,
+        headers: {
+          'authorization': `Bearer ${session.accessToken}`,
+          'chatgpt-account-id': session.accountId,
+          'originator': 'codex_cli_rs',
+          'session-id': deterministicSessionId(options.sessionId),
+          'openai-beta': CODEX_WS_BETA_HEADER,
+          ...attributionHeaders(),
+        },
+        ...(proxy.dispatcher === undefined ? {} : { dispatcher: proxy.dispatcher }),
+        proxyGeneration: proxy.generation,
+        signal: watchdog.signal,
+      })
+
+      let keepConnection = false
+      let audit: Awaited<ReturnType<typeof auditGenerationTransportStart>> | undefined
+      try {
+        const prepared = prepareCodexWebSocketRequest(fullBody, acquired.entry?.continuation)
+        const wireFrame = JSON.stringify({ type: 'response.create', ...prepared.wireBody })
+        const wireBytes = Buffer.byteLength(wireFrame, 'utf8')
+        watchdog.signal.throwIfAborted()
+        audit = await auditGenerationTransportStart({
+          plainBytes: wireBytes,
+          wireBytes,
+          encoding: 'identity',
+          compressionMs: 0,
+          result: 'disabled',
+          transport: 'websocket',
+          incremental: prepared.incremental,
+          fullPlainBytes: prepared.fullPlainBytes,
+        })
+        audit?.setStatus(200)
+
+        const stream = streamCodexWebSocket({
+          socket: acquired.socket,
+          wireFrame,
+          incremental: prepared.incremental,
+          signal: watchdog.signal,
+          onActivity: () => { watchdog.pulse() },
+          onResponseId: id => { audit?.setRequestId(id) },
+        })
+
+        while (true) {
+          const next = await stream.next()
+          if (next.done) {
+            const result = next.value
+            if (!watchdog.signal.aborted && !result.hadErrorFinish && result.responseId !== undefined) {
+              if (acquired.entry !== undefined) {
+                acquired.entry.continuation = buildNextCodexContinuation(
+                  prepared.headerHash,
+                  prepared.fullItemHashes,
+                  result.emittedBlocks,
+                  result.responseId,
+                  normalizeCodexCallIds,
+                )
+              }
+              keepConnection = true
+            }
+            return
+          }
+          yield next.value
+        }
+      } catch (error: unknown) {
+        if (acquired.entry !== undefined) acquired.entry.continuation = undefined
+        keepConnection = false
+        if (error instanceof CodexWebSocketPreviousResponseError && attempt === 0) {
+          await audit?.finish('error')
+          continue
+        }
+        if (error instanceof CodexWebSocketFallbackError) {
+          await audit?.finish(watchdog.signal.aborted ? 'cancelled' : 'transport-error')
+        } else if (error instanceof LlmError && error.code === 'AUTH') {
+          await audit?.finish('http-error')
+        }
+        throw error
+      } finally {
+        acquired.release(keepConnection)
+      }
+    }
+  }
+
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
+      watchdog.signal.throwIfAborted()
       let session = await this.options.tokens.session(account)
-      let response = await this.request(options, session, watchdog.signal)
+      const fullBody = await this.buildRequestBody(options, watchdog.signal)
+      if (this.options.transport === 'auto') {
+        const accountKey = await this.resolveCanonicalAccountKey(account, session)
+        let fellBack = false
+        try {
+          yield* this.streamViaWebSocket(options, accountKey, session, fullBody, watchdog)
+          return
+        } catch (error: unknown) {
+          if (error instanceof CodexWebSocketFallbackError && !watchdog.signal.aborted) {
+            fellBack = true
+          } else if (error instanceof LlmError && error.code === 'AUTH' && !watchdog.signal.aborted) {
+            session = await this.options.tokens.session(account, true)
+            fellBack = true
+          } else {
+            throw error
+          }
+        }
+        if (!fellBack) return
+      }
+
+      let response = await this.requestHttp(options, session, fullBody, watchdog.signal)
       if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token.
         session = await this.options.tokens.session(account, true)
-        response = await this.request(options, session, watchdog.signal)
+        response = await this.requestHttp(options, session, fullBody, watchdog.signal)
       }
       if (!response.ok) {
         throw await httpLlmError(response, 'codex API', {
@@ -1147,11 +1318,12 @@ export class CodexAdapter extends LlmAdapter {
     }
   }
 
-  private async request(options: GenerateOptions, session: CodexSession, signal: AbortSignal): Promise<Response> {
-    const messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal)
-    const fast = this.options.speedFor !== undefined
-      && await this.options.speedFor(options.sessionId, options.model)
-    const body = codexRequestBody(options, toResponsesInput(messages, options.system), fast)
+  private async requestHttp(
+    options: GenerateOptions,
+    session: CodexSession,
+    body: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<Response> {
     const encoded = await codexHttpBody(JSON.stringify(body), this.options.requestCompression, signal)
     signal.throwIfAborted()
     return auditGenerationFetch(() => proxiedFetch(CODEX_API_URL, {
@@ -1168,6 +1340,6 @@ export class CodexAdapter extends LlmAdapter {
       },
       body: encoded.body,
       signal,
-    }), signal, encoded.stats)
+    }), signal, { ...encoded.stats, transport: 'http', incremental: false })
   }
 }

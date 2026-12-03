@@ -14,7 +14,7 @@
  * The OAuth authorize step opens in the user's browser, which uses the
  * browser/system proxy and is outside this module's reach.
  */
-import { ProxyAgent, fetch as undiciFetch } from 'undici'
+import { EnvHttpProxyAgent, ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici'
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { getDefaultAutoSelectFamilyAttemptTimeout, isIP, setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net'
 import { dirname } from 'node:path'
@@ -126,6 +126,11 @@ const DISABLED: ProxyConfig = { enabled: false, url: '', bypass: [] }
 let current: ProxyConfig = DISABLED
 /** The live dispatcher, or undefined when proxies are off/errored. */
 let agent: ProxyAgent | undefined
+/** Env-driven dispatcher for WebSockets when no explicit plugin proxy is active. */
+let envAgent: EnvHttpProxyAgent | undefined
+let envAgentSignature: string | undefined
+/** Monotonic generation bumped whenever proxy configuration changes. */
+let proxyGeneration = 0
 /** Last load/apply failure, surfaced by the config view. */
 let configError: string | undefined
 /** One lazy load of the on-disk config (module-import cheap; file read once). */
@@ -305,6 +310,7 @@ async function applyConfig(cfg: ProxyConfig | undefined): Promise<void> {
   }
   const previous = agent
   agent = next
+  proxyGeneration += 1
   if (previous !== undefined) void previous.close().catch(() => undefined)
 }
 
@@ -377,11 +383,16 @@ async function persistConfig(cfg: ProxyConfig, path: string): Promise<void> {
  */
 export async function resetProxyForTests(): Promise<void> {
   const previous = agent
+  const previousEnv = envAgent
   agent = undefined
+  envAgent = undefined
+  envAgentSignature = undefined
+  proxyGeneration += 1
   current = { ...DISABLED, bypass: [] }
   ready = undefined
   configError = undefined
   if (previous !== undefined) await previous.close().catch(() => undefined)
+  if (previousEnv !== undefined) await previousEnv.close().catch(() => undefined)
 }
 
 /**
@@ -452,6 +463,66 @@ export async function proxiedFetch(input: RequestInfo | URL, init: RequestInit =
   if (dispatcher === undefined) return fetch(input, init)
   const proxied = { ...init, dispatcher } as RequestInit
   return dispatchFetch(input, proxied)
+}
+
+function envProxySignature(): string {
+  return JSON.stringify([
+    process.env.HTTPS_PROXY ?? '',
+    process.env.https_proxy ?? '',
+    process.env.HTTP_PROXY ?? '',
+    process.env.http_proxy ?? '',
+    process.env.NO_PROXY ?? '',
+    process.env.no_proxy ?? '',
+  ])
+}
+
+function envProxyDispatcher(): EnvHttpProxyAgent | undefined {
+  const hasProxy = Boolean(
+    process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy,
+  )
+  const signature = hasProxy ? envProxySignature() : ''
+  if (!hasProxy) {
+    if (envAgent !== undefined) {
+      const previous = envAgent
+      envAgent = undefined
+      envAgentSignature = undefined
+      void previous.close().catch(() => undefined)
+    }
+    return undefined
+  }
+  if (envAgent === undefined || envAgentSignature !== signature) {
+    const previous = envAgent
+    envAgent = new EnvHttpProxyAgent()
+    envAgentSignature = signature
+    if (previous !== undefined) void previous.close().catch(() => undefined)
+  }
+  return envAgent
+}
+
+/**
+ * Resolve the undici WebSocket dispatcher for an outbound subscription socket
+ * (`wss://...` / `ws://...`) plus the current proxy configuration generation.
+ * Uses the plugin's configured {@link ProxyAgent} when enabled and not bypassed,
+ * otherwise falls back to {@link EnvHttpProxyAgent} when HTTP(S)_PROXY is set.
+ */
+export async function proxiedWebSocketOptions(
+  targetUrl: string | URL,
+): Promise<{ dispatcher?: Dispatcher; generation: number }> {
+  await ensureReady()
+  let hostname = ''
+  try {
+    hostname = (targetUrl instanceof URL ? targetUrl : new URL(targetUrl)).hostname
+  } catch {
+    hostname = ''
+  }
+  if (current.enabled && agent !== undefined && !matchesBypass(hostname, current.bypass)) {
+    return { dispatcher: agent, generation: proxyGeneration }
+  }
+  const fallback = envProxyDispatcher()
+  return {
+    ...fallback === undefined ? {} : { dispatcher: fallback },
+    generation: proxyGeneration,
+  }
 }
 
 /**

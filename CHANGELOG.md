@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.9.14-local.23
+
+- Codex 订阅接入按账号隔离的 WebSocket 增量续传（`codex-websocket.ts` / `codex.ts` / `http.ts` / `call-audit.ts` / `index.ts`，不触碰任何 AGY 文件）：
+  - 连接池严格按 `(accountKey, sessionId)` 双键隔离并绑定 `accountId`、`accessToken` 与代理配置代际；切号、登出、token 刷新、代理变更、空闲超 5 分钟或满 55 分钟自动断连回收，杜绝跨账号串连接；同账号同会话并发请求走独立临时连接。
+  - 使用逐项 SHA-256 前缀哈希计算 `previous_response_id` 增量，不常驻缓存历史 base64 图片字节；长图多轮工具调用仅上传本轮新增内容，`/compact` / 改消息 / 参数变化自动全量重建；`previous_response_id` 失效自动重连重发全量；握手失败或吐块前断连自动透明回退到现有 HTTP+Zstd；吐块后断连不重复发请求；限流事件保留 `RATE_LIMIT` 与等待时间；审计日志 `calls.jsonl` 增记 `transport`、`incremental` 与 `fullPlainBytes`。
+  - 默认 `codex.transport: 'auto'`（可在配置中设为 `'http'` 关闭）。
+- Account-isolated WebSocket incremental continuation for ChatGPT (Codex) (`codex-websocket.ts` / `codex.ts` / `http.ts` / `call-audit.ts` / `index.ts`; zero AGY changes): pool sockets strictly by `(accountKey, sessionId)` bound to `accountId`, `accessToken`, and proxy generation with immediate eviction on logout/refresh/proxy change/5m idle/55m max age; SHA-256 per-item prefix hashing sends `previous_response_id` deltas without retaining base64 image blobs in memory; auto-retries full context on rejected `previous_response_id`, transparently falls back to HTTP+Zstd on pre-output transport failures, preserves `RATE_LIMIT` reset delays, isolates concurrent same-session requests onto ephemeral sockets, and records `transport`, `incremental`, and `fullPlainBytes` in `calls.jsonl` (`codex.transport` defaults to `'auto'`).
+
 ## 0.9.14-local.22
 
 - 订阅池冷却修复（`pool.ts` / `pool-health.ts`）：单成员池遇瞬态 `SERVER` / `TIMEOUT` 不再写入全局共享冷却，交由当前失败会话走 DSH 单会话退避，避免单个子智能体过载连坐锁死主会话；多成员池某成员吐出真实内容时调用 `clearTransient()` 清除并发撞出的瞬态 `SERVER` / `TIMEOUT` 冷却（不碰 `QUOTA` / `RATE_LIMIT` / `AUTH`）。
