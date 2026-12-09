@@ -1,5 +1,12 @@
 # 变更记录
 
+## 0.9.14-local.25
+
+- Antigravity bridge（`vendor/antigravity-bridge/stream-proxy.js` / `conversation.js` / `runtime.js`）将 180s 模型空闲看门狗与 `AiStreamProxy` 的 L4 下行字节活跃度联动，避免长工具调用参数（如大型 `write_file`）在 `agy acp` 静默缓冲期间被误判为 `MODEL_IDLE` 并反复 `session/cancel`：
+  - `AiStreamProxy` 在受监视 AI 流隧道上记录最近下行字节时间及 60s 滚动 1 秒分桶，新增 `getDownstreamActivity()`：要求存在活跃隧道、近 30s 有下行字节且窗口内累计 ≥ 3 个活跃秒与 ≥ 512 字节，精准过滤 1–2s 的定时元数据轮询（`fetchAvailableModels` / `loadCodeAssist`）与 TLS 握手。
+  - `AcpTurn.watchIdleRecovery` 在 180s 看门狗到期时若 L4 下行流持续活跃，按 30s 步长顺延取消并受 600s（10 分钟）总上限约束；收到真实 ACP 进展即重置计时；`awaitingIdleCancel`（取消确认等待）阶段永不顺延。
+- Integrate Antigravity bridge's 180s idle watchdog (`stream-proxy.js`, `conversation.js`, `runtime.js`) with `AiStreamProxy` L4 downstream byte activity: track rolling 1-second buckets on watched AI streaming tunnels (requiring an open tunnel, activity within 30s, ≥ 3 active seconds, and ≥ 512 bytes to reject 1–2s metadata polls) and defer `session/cancel` in 30s increments up to a 600s hard cap while never extending cancel-ack timeouts.
+
 ## 0.9.14-local.24
 
 - Antigravity bridge（`vendor/antigravity-bridge/history.js` / `runtime.js` / `index.js`）在 `hybrid` / `native` 模式下保留 DSH `persona.suffix`（自定义模式附加规则，如进度汇报、Matt 工作流与委派约束）：

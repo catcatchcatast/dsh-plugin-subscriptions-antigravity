@@ -130,6 +130,10 @@ export class AiStreamProxy {
     tunnels = new Set();
     sweepTimer = null;
     lastSweepMs = 0;
+    /** Timestamp (ms) of the latest downstream chunk observed on any watched AI tunnel. */
+    lastWatchedDownstreamMs = 0;
+    /** Rolling 1-second buckets of downstream bytes on watched AI tunnels (pruned to last 60s). */
+    watchedDownstreamBuckets = [];
     stats = {
         totalConnections: 0,
         watchedConnections: 0,
@@ -298,6 +302,7 @@ export class AiStreamProxy {
                     if (watched) {
                         tunnel.upstreamBytes += leftover.length;
                         tunnel.lastUpstreamDataMs = ts;
+                        this.recordWatchedDownstream(leftover.length, ts);
                     }
                     clientSocket.write(leftover);
                 }
@@ -318,6 +323,7 @@ export class AiStreamProxy {
                     tunnel.upstreamBytes += chunk.length;
                     tunnel.lastUpstreamDataMs = t;
                     tunnel.lastActivityMs = t;
+                    this.recordWatchedDownstream(chunk.length, t);
                 });
             }
             clientSocket.pipe(upstreamSocket);
@@ -508,6 +514,80 @@ export class AiStreamProxy {
         this.onLog('INFO', `antigravity-acp: [stream-proxy] listening on ${this.url} (idle=${this.idleTimeoutSec}s, mid=${this.midStreamTimeoutSec}s, upstream=${this.upstreamProxy?.masked ?? 'direct'})`);
         return { host: this.host, port: this.boundPort, url: this.url };
     }
+    /**
+     * Record downstream bytes received from a watched AI streaming host into
+     * 1-second buckets so the ACP idle watchdog can distinguish sustained SSE
+     * generation (e.g. large `write_file` arguments) from brief 60s metadata polls.
+     */
+    recordWatchedDownstream(bytes, nowMs = Date.now()) {
+        if (bytes <= 0)
+            return;
+        if (nowMs > this.lastWatchedDownstreamMs)
+            this.lastWatchedDownstreamMs = nowMs;
+        const sec = Math.floor(nowMs / 1000);
+        const last = this.watchedDownstreamBuckets[this.watchedDownstreamBuckets.length - 1];
+        if (last !== undefined && last.sec === sec) {
+            last.bytes += bytes;
+        }
+        else if (last !== undefined && last.sec > sec) {
+            const existing = this.watchedDownstreamBuckets.find(entry => entry.sec === sec);
+            if (existing !== undefined)
+                existing.bytes += bytes;
+            else
+                this.watchedDownstreamBuckets.push({ sec, bytes });
+        }
+        else {
+            this.watchedDownstreamBuckets.push({ sec, bytes });
+        }
+        const minSec = sec - 60;
+        if (this.watchedDownstreamBuckets.length > 64) {
+            this.watchedDownstreamBuckets = this.watchedDownstreamBuckets.filter(entry => entry.sec >= minSec);
+        }
+        else {
+            while (this.watchedDownstreamBuckets.length > 0 && this.watchedDownstreamBuckets[0].sec < minSec) {
+                this.watchedDownstreamBuckets.shift();
+            }
+        }
+    }
+    /**
+     * Summarize recent L4 downstream activity on watched AI streaming tunnels.
+     * Requires an open watched tunnel, recent downstream traffic within `windowMs`,
+     * and sustained delivery across at least `minActiveSeconds` distinct seconds
+     * with at least `minBytes` total bytes to filter out brief `fetchAvailableModels`
+     * / `loadCodeAssist` metadata polls and TLS handshakes.
+     */
+    getDownstreamActivity(nowMs = Date.now(), options = {}) {
+        const windowMs = options.windowMs ?? 30_000;
+        const minActiveSeconds = options.minActiveSeconds ?? 3;
+        const minBytes = options.minBytes ?? 512;
+        let activeWatchedTunnels = 0;
+        for (const t of this.tunnels) {
+            if (t.watched && t.connected && !t.closed)
+                activeWatchedTunnels += 1;
+        }
+        const nowSec = Math.floor(nowMs / 1000);
+        const cutoffSec = Math.floor((nowMs - windowMs) / 1000);
+        let activeSeconds = 0;
+        let bytesInWindow = 0;
+        for (const entry of this.watchedDownstreamBuckets) {
+            if (entry.sec >= cutoffSec && entry.sec <= nowSec) {
+                activeSeconds += 1;
+                bytesInWindow += entry.bytes;
+            }
+        }
+        const lastDownstreamMs = this.lastWatchedDownstreamMs;
+        const recent = activeWatchedTunnels > 0
+            && lastDownstreamMs > 0
+            && nowMs - lastDownstreamMs <= windowMs;
+        const streaming = recent && activeSeconds >= minActiveSeconds && bytesInWindow >= minBytes;
+        return {
+            activeWatchedTunnels,
+            lastDownstreamMs,
+            activeSeconds,
+            bytesInWindow,
+            streaming,
+        };
+    }
     /** Current live diagnostics snapshot. */
     getStats() {
         let watchedActive = 0;
@@ -524,6 +604,7 @@ export class AiStreamProxy {
             upstreamProxy: this.upstreamProxy?.masked ?? '',
             activeTunnels: this.tunnels.size,
             watchedActiveTunnels: watchedActive,
+            lastWatchedDownstreamMs: this.lastWatchedDownstreamMs,
             ...this.stats,
         };
     }
@@ -533,6 +614,8 @@ export class AiStreamProxy {
             clearInterval(this.sweepTimer);
             this.sweepTimer = null;
         }
+        this.lastWatchedDownstreamMs = 0;
+        this.watchedDownstreamBuckets = [];
         for (const tunnel of [...this.tunnels]) {
             tunnel.closed = true;
             if (tunnel.connectTimer)

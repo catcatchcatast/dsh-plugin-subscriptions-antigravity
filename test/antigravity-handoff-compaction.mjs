@@ -39,6 +39,7 @@ import {
 } from '../vendor/antigravity-bridge/preflight.js'
 import { QuotaReader } from '../vendor/antigravity-bridge/quota.js'
 import { AntigravityRuntime } from '../vendor/antigravity-bridge/runtime.js'
+import { AiStreamProxy } from '../vendor/antigravity-bridge/stream-proxy.js'
 import {
   conversationsDir,
   detectUsageSource,
@@ -1156,4 +1157,112 @@ test('modelContextWindows: narrows only targeted model (e.g. gemini-4-neon=480K)
   })
   t.after(() => narrowedRuntime.dispose())
   assert.equal(narrowedRuntime.contextWindowFor('gemini-4-neon'), 262_144)
+})
+
+test('L4 stream watchdog: AiStreamProxy distinguishes sustained SSE downstream traffic from 1-2s metadata polls', () => {
+  const proxy = new AiStreamProxy({ idleTimeoutSec: 90 })
+  const fakeTunnel = {
+    host: 'daily-cloudcode-pa.googleapis.com',
+    port: 443,
+    watched: true,
+    connected: true,
+    closed: false,
+  }
+  proxy.tunnels.add(fakeTunnel)
+
+  // 1) Isolated 1-2s burst (like fetchAvailableModels + loadCodeAssist every 60s) must NOT count as streaming.
+  const t0 = 1_700_000_000_000
+  proxy.recordWatchedDownstream(2048, t0)
+  proxy.recordWatchedDownstream(1024, t0 + 400)
+  const pollActivity = proxy.getDownstreamActivity(t0 + 2_000)
+  assert.equal(pollActivity.activeWatchedTunnels, 1)
+  assert.equal(pollActivity.activeSeconds, 1)
+  assert.equal(pollActivity.streaming, false, 'single-second metadata poll must not extend 180s watchdog')
+
+  // 2) Sustained SSE chunks across >=3 distinct seconds with >=512B counts as active streaming.
+  proxy.recordWatchedDownstream(600, t0 + 3_000)
+  proxy.recordWatchedDownstream(700, t0 + 6_000)
+  const streamActivity = proxy.getDownstreamActivity(t0 + 8_000)
+  assert.equal(streamActivity.activeSeconds, 3)
+  assert.ok(streamActivity.bytesInWindow >= 4000)
+  assert.equal(streamActivity.streaming, true)
+
+  // 3) Once downstream silence exceeds windowMs (30s), streaming flips back to false.
+  const staleActivity = proxy.getDownstreamActivity(t0 + 40_000)
+  assert.equal(staleActivity.streaming, false)
+
+  // 4) When watched tunnel closes, streaming is false even if bytes arrived recently.
+  fakeTunnel.closed = true
+  const closedActivity = proxy.getDownstreamActivity(t0 + 8_000)
+  assert.equal(closedActivity.activeWatchedTunnels, 0)
+  assert.equal(closedActivity.streaming, false)
+})
+
+test('L4 stream watchdog: AcpTurn defers 180s cancel while L4 stream is active, cancels on stall or hard cap, and never extends cancel-ack', async () => {
+  // 1) Defer cancel while L4 active, then recover when real ACP progress arrives.
+  {
+    const turn = new AcpTurn('t-defer', true)
+    turn.idleTimeoutMs = 40
+    turn.streamExtendIntervalMs = 25
+    turn.maxStreamExtendMs = 400
+    let checks = 0
+    let cancelled = 0
+    let interrupted = 0
+    turn.watchIdleRecovery(
+      () => true,
+      () => { cancelled++ },
+      () => { interrupted++ },
+      { checkStreamActive: () => { checks++; return true } },
+    )
+    await new Promise(r => setTimeout(r, 95))
+    assert.ok(checks >= 2, `expected >=2 L4 checks during deferred window, got ${checks}`)
+    assert.equal(cancelled, 0, 'must not cancel while L4 stream is active')
+    assert.equal(interrupted, 0)
+    // Real ACP progress resets the silent span cleanly.
+    turn.noteModelProgress()
+    turn.stopWatching()
+  }
+
+  // 2) Cancel promptly once L4 stream stops receiving downstream bytes.
+  {
+    const turn = new AcpTurn('t-stall', true)
+    turn.idleTimeoutMs = 35
+    turn.streamExtendIntervalMs = 20
+    turn.maxStreamExtendMs = 400
+    let active = true
+    let cancelled = 0
+    turn.watchIdleRecovery(
+      () => true,
+      () => { cancelled++ },
+      () => {},
+      { checkStreamActive: () => active },
+    )
+    await new Promise(r => setTimeout(r, 60))
+    assert.equal(cancelled, 0)
+    active = false
+    await new Promise(r => setTimeout(r, 50))
+    assert.equal(cancelled, 1, 'must cancel promptly after L4 stream stalls')
+    turn.stopWatching()
+  }
+
+  // 3) Hard ceiling (maxStreamExtendMs) cancels even if L4 stays continuously active, and cancel-ack never extends.
+  {
+    const turn = new AcpTurn('t-cap', true)
+    turn.idleTimeoutMs = 30
+    turn.streamExtendIntervalMs = 20
+    turn.maxStreamExtendMs = 85
+    let cancelled = 0
+    let interruptedErr
+    turn.watchIdleRecovery(
+      () => true,
+      () => { cancelled++ },
+      (err) => { interruptedErr = err },
+      { checkStreamActive: () => true },
+    )
+    await new Promise(r => setTimeout(r, 175))
+    assert.equal(cancelled, 1, 'hard cap must eventually trigger cancel even under nonstop L4 traffic')
+    assert.ok(interruptedErr !== undefined, 'cancel-ack timeout must fire without L4 extension')
+    assert.match(interruptedErr.message, /未收到上次请求的取消回执/)
+    turn.stopWatching()
+  }
 })

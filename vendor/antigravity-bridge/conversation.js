@@ -236,8 +236,18 @@ export class AcpTurn {
     }
     // 普通回答与历史分片共用空闲预算，仅在 ACP 确认取消后重发。
     awaitingIdleCancel = false;
-    watchIdleRecovery(isCurrent, cancel, interrupt) {
+    /** Base ACP silence timeout before checking L4 stream activity or cancelling (3 minutes). */
+    idleTimeoutMs = 180_000;
+    /** Re-check cadence when L4 downstream bytes prove the upstream SSE stream is still active. */
+    streamExtendIntervalMs = 30_000;
+    /** Hard ceiling for silent-ACP extension even under continuous L4 downstream traffic (10 minutes). */
+    maxStreamExtendMs = 600_000;
+    idleWatchStartedAt = 0;
+    checkStreamActive;
+    watchIdleRecovery(isCurrent, cancel, interrupt, options) {
         this.awaitingIdleCancel = false;
+        this.checkStreamActive = options?.checkStreamActive;
+        this.idleWatchStartedAt = Date.now();
         this.watchModel(() => {
             if (!isCurrent())
                 return;
@@ -249,7 +259,7 @@ export class AcpTurn {
             this.finished = true;
             this.stopWatching();
             cancel();
-            this.waitForFirstResponse(() => interrupt(idleError('未收到上次请求的取消回执，自动续接已暂停。')));
+            this.waitForFirstResponse(() => interrupt(idleError('未收到上次请求的取消回执，自动续接已暂停。')), { allowStreamExtend: false });
         });
     }
     exhaustedIdleError() {
@@ -271,6 +281,7 @@ export class AcpTurn {
         return true;
     }
     noteModelProgress() {
+        this.idleWatchStartedAt = Date.now();
         if (!this.firstResponseTimer)
             return;
         this.clearFirstResponseTimer();
@@ -281,6 +292,7 @@ export class AcpTurn {
         if (!this.onModelIdle || this.finished || this.awaitingTools || this.pendingCalls.size ||
             [...this.calls.values()].some(call => !call.result.settled))
             return;
+        this.idleWatchStartedAt = Date.now();
         this.clearFirstResponseTimer();
         this.waitForFirstResponse(this.onModelIdle);
     }
@@ -297,9 +309,14 @@ export class AcpTurn {
     }
     stopWatching() {
         this.onModelIdle = undefined;
+        this.checkStreamActive = undefined;
         this.clearFirstResponseTimer();
     }
-    waitForFirstResponse(onTimeout) {
+    waitForFirstResponse(onTimeout, options = {}) {
+        const allowStreamExtend = options.allowStreamExtend !== false;
+        const delayMs = options.delayMs ?? this.idleTimeoutMs;
+        if (options.delayMs === undefined)
+            this.idleWatchStartedAt = Date.now();
         this.firstResponseTimer = setTimeout(() => {
             this.firstResponseTimer = undefined;
             // An unfinished status prefix can still be real model text.
@@ -307,10 +324,19 @@ export class AcpTurn {
             if (held.trim()) {
                 this.events.push({ kind: 'text', text: held });
                 this.resumeModel();
+                return;
             }
-            else
-                onTimeout();
-        }, 180_000);
+            if (allowStreamExtend && !this.awaitingIdleCancel && typeof this.checkStreamActive === 'function') {
+                const elapsedMs = Date.now() - this.idleWatchStartedAt;
+                const remainingMs = this.maxStreamExtendMs - elapsedMs;
+                if (remainingMs > 0 && this.checkStreamActive()) {
+                    const nextDelay = Math.min(this.streamExtendIntervalMs, remainingMs);
+                    this.waitForFirstResponse(onTimeout, { allowStreamExtend: true, delayMs: nextDelay });
+                    return;
+                }
+            }
+            onTimeout();
+        }, delayMs);
     }
     clearFirstResponseTimer() {
         if (this.firstResponseTimer === undefined)

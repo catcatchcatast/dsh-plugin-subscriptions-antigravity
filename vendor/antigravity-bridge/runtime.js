@@ -2280,7 +2280,18 @@ export class AntigravityRuntime {
         turn.cancelUpstreamRetry = cancelOnce;
         turn.onUpstreamRetry = error => interrupt(mapError(error));
         if (waitForFirstResponse) {
-            turn.watchIdleRecovery(() => !turn.modelSignal?.aborted && conv.turn === turn && conv.promptGen === generation, cancelOnce, interrupt);
+            const checkStreamActive = () => {
+                const proxy = conv.accountId !== undefined ? this.slots.get(conv.accountId)?.streamProxy : undefined;
+                if (proxy === undefined)
+                    return false;
+                const activity = proxy.getDownstreamActivity();
+                if (activity.streaming) {
+                    this.host.log.info(`antigravity-acp: [${conv.tag}] deferring 180s MODEL_IDLE cancel while L4 AI stream is actively receiving downstream bytes (${activity.bytesInWindow}B across ${activity.activeSeconds}s in last 30s)`);
+                    return true;
+                }
+                return false;
+            };
+            turn.watchIdleRecovery(() => !turn.modelSignal?.aborted && conv.turn === turn && conv.promptGen === generation, cancelOnce, interrupt, { checkStreamActive });
         }
         const p = proc.prompt(sessionId, blocks).then(async (result) => {
             if (conv.turn !== turn || conv.promptGen !== generation)
