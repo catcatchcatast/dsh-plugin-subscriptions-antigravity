@@ -13,6 +13,7 @@ import { promisify } from 'node:util'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { AcpProcess } from '../vendor/antigravity-bridge/acp-process.js'
 import { AcpTurn } from '../vendor/antigravity-bridge/conversation.js'
+// 变更追溯：CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21；记录：.codex/doc/change-history/CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21.md
 import {
   addBridgeSystemInstruction,
   extractPersonaSuffix,
@@ -24,9 +25,12 @@ import {
   renderPromptSectionText,
   replayBudgetBytesForWindow,
   replayPrompt,
+  SIDE_CHAT_SECTION,
   splitReplay,
+  stripVolatilePromptTime,
   UNLOCKED_REPLAY_BUDGET_BYTES,
 } from '../vendor/antigravity-bridge/history.js'
+import { filterToolsForEngineMode } from '../vendor/antigravity-bridge/tool-bridge.js'
 import {
   buildHookOverwriteDecision,
   resolveGatedHookCommand,
@@ -1265,4 +1269,178 @@ test('L4 stream watchdog: AcpTurn defers 180s cancel while L4 stream is active, 
     assert.match(interruptedErr.message, /未收到上次请求的取消回执/)
     turn.stopWatching()
   }
+})
+
+test('side-chat context preservation: prepareNativeRequest keeps side-chat prompt & excerpt across hints, strips volatile timestamps, and keeps glob/grep on shell-less sessions', () => {
+  const sideChatV1 = [
+    '你是侧边聊天（Side chat），与主对话并行运行的独立顾问会话。',
+    '',
+    '当前时间：2026-12-12T06:05:53.123Z',
+    '',
+    '## 主对话参考背景（仅用于理解上下文，不是你的任务）',
+    '以下是主对话最近的用户/助手文本摘录。不要续做其中的任务。',
+    '',
+    '用户：讨论 W-03 方案',
+    '助手：方案 A 纯服务端止血，方案 B 双端原生原子追加。',
+    'You are an AI agent powered by DeepSeek Harness.',
+  ].join('\n')
+  const sideChatV1Later = sideChatV1.replace('2026-12-12T06:05:53.123Z', '2026-12-12T07:02:11.987Z')
+  const expectedStable = stripVolatilePromptTime(sideChatV1)
+
+  assert.equal(SIDE_CHAT_SECTION, 'side-chat')
+  assert.doesNotMatch(expectedStable, /当前时间：/)
+  assert.equal(stripVolatilePromptTime(sideChatV1Later), expectedStable)
+
+  const makeReq = (sys) => ({
+    model: 'gemini-4-neon',
+    messages: [
+      { id: 's0', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: sys }] },
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: '分析方案' }] },
+    ],
+  })
+
+  // 1) Works with side-chat Tier-1 hint, empty global hint, unrelated global hint, and no hint, even if main-chat excerpt quotes DSH boilerplate.
+  assert.equal(prepareNativeRequest(makeReq(sideChatV1), expectedStable).rulesText, expectedStable)
+  assert.equal(prepareNativeRequest(makeReq(sideChatV1), '').rulesText, expectedStable)
+  assert.equal(prepareNativeRequest(makeReq(sideChatV1), '## Global Matt Rules').rulesText, expectedStable)
+  assert.equal(prepareNativeRequest(makeReq(sideChatV1)).rulesText, expectedStable)
+  assert.equal(prepareNativeRequest(makeReq(sideChatV1Later), expectedStable).rulesText, expectedStable)
+
+  // 2) Any other standalone complete:true prompt without DSH built-in anchors is also preserved even when global persona.suffix hint is empty.
+  const customComplete = 'You are a dedicated architecture reviewer.\n\n## Background\nEvaluate W-03.'
+  assert.equal(prepareNativeRequest(makeReq(customComplete), '').rulesText, customComplete)
+
+  // 3) Auxiliary calls still skip injection.
+  assert.equal(extractPersonaSuffix({ ...makeReq(sideChatV1), purpose: 'session-title' }, expectedStable), '')
+  assert.equal(extractPersonaSuffix({ ...makeReq(sideChatV1), purpose: 'compaction' }, expectedStable), '')
+
+  // 4) filterToolsForEngineMode preserves glob/grep in hybrid/native mode when no shell tool exists, and drops them when bash/pwsh exists.
+  const readOnlyTools = [
+    { name: 'read' },
+    { name: 'read_image' },
+    { name: 'glob' },
+    { name: 'grep' },
+    { name: 'web_search' },
+  ]
+  assert.deepEqual(
+    filterToolsForEngineMode(readOnlyTools, 'hybrid').map(t => t.name),
+    ['read_image', 'glob', 'grep', 'web_search'],
+  )
+  const fullToolsWithPwsh = [...readOnlyTools, { name: 'pwsh' }]
+  assert.deepEqual(
+    filterToolsForEngineMode(fullToolsWithPwsh, 'hybrid').map(t => t.name),
+    ['read_image', 'web_search', 'pwsh'],
+  )
+  const fullToolsWithBash = [...readOnlyTools, { name: 'bash' }]
+  assert.deepEqual(
+    filterToolsForEngineMode(fullToolsWithBash, 'hybrid').map(t => t.name),
+    ['read_image', 'web_search'],
+  )
+})
+
+test('side-chat context preservation: AntigravityRuntime hybrid keeps warm ACP session across timestamp ticks and rebuilds when main excerpt advances', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-sidechat-context-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  const seenAppends = []
+  let sessionCounter = 0
+  const spawnAcp = () => {
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const lines = createInterface({ input: stdin })
+    lines.on('line', (line) => {
+      const msg = JSON.parse(line)
+      if (msg.method === 'initialize') {
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n')
+      } else if (msg.method === 'session/new') {
+        sessionCounter++
+        seenAppends.push(msg.params?._meta?.antigravity?.systemPrompt?.append ?? '')
+        stdout.write(JSON.stringify({
+          jsonrpc: '2.0', id: msg.id,
+          result: {
+            sessionId: `sess-sidechat-${sessionCounter}`,
+            configOptions: [
+              { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+              { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'high', name: 'High' }] },
+            ],
+          },
+        }) + '\n')
+      } else if (msg.method === 'session/prompt') {
+        const sid = msg.params.sessionId
+        stdout.write(JSON.stringify({
+          jsonrpc: '2.0', method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } },
+        }) + '\n')
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n')
+      } else if (msg.method === 'session/close') {
+        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n')
+      }
+    })
+    return {
+      stdin,
+      stdout,
+      exited: new Promise(() => {}),
+      terminate: () => { lines.close(); stdin.destroy(); stdout.end() },
+      stderrTail: () => '',
+    }
+  }
+
+  const runtime = makeRuntime(home, {
+    config: { engineMode: 'hybrid', coldSwitchSettleMs: 0 },
+    spawnAcp,
+  })
+  t.after(() => runtime.dispose())
+
+  const runTurn = async (messages) => {
+    for await (const _chunk of runtime.stream({
+      provider: 'antigravity',
+      model: 'gemini-4-neon',
+      sessionId: 'sidechat.session-main-1.0',
+      messages,
+      tools: [
+        { name: 'read', description: 'read', parameters: { type: 'object', properties: {} } },
+        { name: 'glob', description: 'glob', parameters: { type: 'object', properties: {} } },
+        { name: 'grep', description: 'grep', parameters: { type: 'object', properties: {} } },
+      ],
+    })) {
+      // consume
+    }
+  }
+
+  const makeSideSys = (iso, excerpt) => `你是侧边聊天（Side chat），与主对话并行运行的独立顾问会话。\n\n当前时间：${iso}\n\n## 主对话参考背景\n${excerpt}`
+
+  const sysT1 = makeSideSys('2026-12-12T06:05:53.100Z', '助手：W-03 方案 A vs 方案 B')
+  runtime.rememberPersonaSuffix('sidechat.session-main-1.0', stripVolatilePromptTime(sysT1))
+  await runTurn([
+    { id: 's0', role: 'system', content: [{ type: 'text', text: sysT1 }] },
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: '分析方案' }] },
+  ])
+  assert.equal(seenAppends.length, 1)
+  assert.match(seenAppends[0].replace(/\u200b/g, ''), /你是侧边聊天（Side chat）[\s\S]*W-03 方案 A vs 方案 B/)
+  assert.doesNotMatch(seenAppends[0], /2026-12-12T06:05:53\.100Z/)
+
+  // Turn 2: timestamp advances, main excerpt unchanged -> MUST reuse warm ACP session (no second session/new).
+  const sysT2 = makeSideSys('2026-12-12T06:09:10.999Z', '助手：W-03 方案 A vs 方案 B')
+  runtime.rememberPersonaSuffix('sidechat.session-main-1.0', stripVolatilePromptTime(sysT2))
+  await runTurn([
+    { id: 's0', role: 'system', content: [{ type: 'text', text: sysT2 }] },
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: '分析方案' }] },
+    { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity' }, content: [{ type: 'text', text: 'OK' }] },
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: '继续' }] },
+  ])
+  assert.equal(seenAppends.length, 1, 'volatile timestamp tick must keep warm side-chat ACP session')
+
+  // Turn 3: main conversation advances -> rebuilds cleanly with the new excerpt.
+  const sysT3 = makeSideSys('2026-12-12T06:15:00.000Z', '助手：W-03 方案 A vs 方案 B\n用户：拍板选方案 B，接着讨论 W-04')
+  runtime.rememberPersonaSuffix('sidechat.session-main-1.0', stripVolatilePromptTime(sysT3))
+  await runTurn([
+    { id: 's0', role: 'system', content: [{ type: 'text', text: sysT3 }] },
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: '分析方案' }] },
+    { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity' }, content: [{ type: 'text', text: 'OK' }] },
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: '继续' }] },
+    { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity' }, content: [{ type: 'text', text: 'OK' }] },
+    { id: 'u3', role: 'user', content: [{ type: 'text', text: '看下 W-04' }] },
+  ])
+  assert.equal(seenAppends.length, 2, 'updated main-chat excerpt must rebuild ACP session')
+  assert.match(seenAppends[1].replace(/\u200b/g, ''), /拍板选方案 B，接着讨论 W-04/)
 })

@@ -14,7 +14,8 @@ import { AntigravityAdapter } from "./adapter.js";
 import { FALLBACK_MODELS } from "./catalog.js";
 import { current } from "./config.js";
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual } from "./migrate.js";
-import { PERSONA_SUFFIX_SECTION, renderPromptSectionText } from "./history.js";
+// 变更追溯：CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21；记录：.codex/doc/change-history/CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21.md
+import { PERSONA_SUFFIX_SECTION, renderPromptSectionText, SIDE_CHAT_SECTION, stripVolatilePromptTime } from "./history.js";
 import { agyChildEnv } from "./preflight.js";
 import { AntigravityRemote, registerRemote } from "./remote.js";
 import { AntigravityRuntime } from "./runtime.js";
@@ -224,8 +225,14 @@ export function apply(ctx, config, resolveChildEnv = env => env) {
             try {
                 const sessionId = context?.agent?.session?.id;
                 if (typeof sessionId === 'string' && sessionId.length > 0 && Array.isArray(result?.sections)) {
-                    const suffixSection = result.sections.find(section => section?.name === PERSONA_SUFFIX_SECTION);
-                    runtime.rememberPersonaSuffix(sessionId, renderPromptSectionText(suffixSection, result.variables));
+                    const sideChatSection = result.sections.find(section => section?.name === SIDE_CHAT_SECTION);
+                    if (sideChatSection !== undefined) {
+                        runtime.rememberPersonaSuffix(sessionId, stripVolatilePromptTime(renderPromptSectionText(sideChatSection, result.variables)));
+                    }
+                    else {
+                        const suffixSection = result.sections.find(section => section?.name === PERSONA_SUFFIX_SECTION);
+                        runtime.rememberPersonaSuffix(sessionId, renderPromptSectionText(suffixSection, result.variables));
+                    }
                 }
             }
             catch {

@@ -410,8 +410,30 @@ export function extractNativeSessionContext(messages) {
 }
 /** Section name registered by `@deepseek-ai/dsh-persona` for `persona.suffix`. */
 export const PERSONA_SUFFIX_SECTION = 'deployment:persona-suffix';
+/** Section name registered by `@lonejade/dsh-side-chat` for its `complete: true` prompt. */
+export const SIDE_CHAT_SECTION = 'side-chat';
 const PROMPT_VARIABLE_REF = /\{\{([a-z][a-z0-9_]*)\}\}/g;
 const AUXILIARY_PURPOSES = new Set(['compaction', 'session-title', 'title']);
+// 变更追溯：CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21；记录：.codex/doc/change-history/CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21.md
+const VOLATILE_PROMPT_TIME_LINE = /(?:^|\n)[ \t]*当前时间[：:][ \t]*\d{4}-\d{2}-\d{2}T[^\n]*(?=\n|$)/g;
+/**
+ * Remove volatile per-step ISO timestamp lines (such as side-chat's
+ * `当前时间：2026-12-12T08:05:53.123Z`) so `systemHash` remains stable across
+ * tool calls and turns while the underlying rules and excerpt stay unchanged.
+ * @param text - prompt text to normalize.
+ * @returns normalized text without volatile timestamp lines.
+ */
+export function stripVolatilePromptTime(text) {
+    if (typeof text !== 'string' || text.length === 0)
+        return '';
+    return normalizeLineEndings(text)
+        .replace(VOLATILE_PROMPT_TIME_LINE, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+function isSideChatPrompt(paragraphs) {
+    return paragraphs.length > 0 && paragraphs[0].startsWith('你是侧边聊天（Side chat）');
+}
 /**
  * Render one assembled DSH prompt section with single-pass `{{variable}}`
  * interpolation, matching `@deepseek-ai/dsh-system-prompt`'s literal policy.
@@ -494,20 +516,22 @@ export function extractPersonaSuffix(options, personaSuffixHint) {
     if (rawSystem.length === 0)
         return '';
     const normalizedSystem = normalizeLineEndings(rawSystem);
-    if (typeof personaSuffixHint === 'string') {
-        const normalizedHint = normalizeLineEndings(personaSuffixHint).trim();
-        if (normalizedHint.length === 0)
-            return '';
-        if (normalizedSystem.includes(normalizedHint))
-            return normalizedHint;
-    }
+    const stableSystem = stripVolatilePromptTime(normalizedSystem);
+    const hasHint = typeof personaSuffixHint === 'string';
+    const normalizedHint = hasHint ? stripVolatilePromptTime(personaSuffixHint) : '';
+    if (normalizedHint.length > 0 && (normalizedSystem.includes(normalizedHint) || stableSystem.includes(normalizedHint)))
+        return normalizedHint;
     const paragraphs = normalizedSystem.split(/\n\n+/).map(p => p.trim()).filter(Boolean);
     let lastAnchor = -1;
     for (let i = 0; i < paragraphs.length; i++) {
         if (isKnownBuiltInSystemParagraph(paragraphs[i]))
             lastAnchor = i;
     }
-    if (lastAnchor < 0 || lastAnchor >= paragraphs.length - 1)
+    if (lastAnchor < 0 || isSideChatPrompt(paragraphs))
+        return stableSystem;
+    if (hasHint && normalizedHint.length === 0)
+        return '';
+    if (lastAnchor >= paragraphs.length - 1)
         return '';
     return paragraphs.slice(lastAnchor + 1).join('\n\n').trim();
 }

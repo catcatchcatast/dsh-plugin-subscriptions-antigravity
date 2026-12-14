@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.9.14-local.26
+
+- Antigravity bridge（`vendor/antigravity-bridge/history.js` / `index.js` / `tool-bridge.js`）修复 `hybrid` / `native` 模式下侧边聊天（`@lonejade/dsh-side-chat`）丢失主对话上下文及无法检索工作区目录的问题：
+  - `system-prompt/assemble` 观察回调新增识别 `side-chat` 段，`extractPersonaSuffix` 兼容无 DSH 内置段落锚点的 `complete: true` 自定义完整系统提示词，将侧边聊天规则与主对话最近摘录（`## 主对话参考背景`）完整注入 `<user_rules>`；
+  - 新增 `stripVolatilePromptTime` 剥离侧边聊天每步变动的毫秒级 `当前时间：<ISO>` 行，避免工具调用中途或同上下文多轮对话因 `systemHash` 变化反复重建 ACP 会话并击穿缓存，仅在主对话摘录真实推进时刷新；
+  - `filterToolsForEngineMode` 在无 Shell 工具（无 `bash`/`pwsh`）的只读会话中保留 DSH MCP 桥接的 `glob` 与 `grep` 工具，恢复目录遍历与代码搜索能力，不影响常规带 Shell 会话的工具集与缓存。
+- Preserve standalone `complete: true` custom prompts (such as `@lonejade/dsh-side-chat`) in `hybrid`/`native` Antigravity bridge while stripping volatile per-step `当前时间：<ISO>` lines to keep `systemHash` warm across tool steps, and retain MCP `glob`/`grep` tools on shell-less read-only sessions.
+
 ## 0.9.14-local.25
 
 - Antigravity bridge（`vendor/antigravity-bridge/stream-proxy.js` / `conversation.js` / `runtime.js`）将 180s 模型空闲看门狗与 `AiStreamProxy` 的 L4 下行字节活跃度联动，避免长工具调用参数（如大型 `write_file`）在 `agy acp` 静默缓冲期间被误判为 `MODEL_IDLE` 并反复 `session/cancel`：
@@ -108,3 +116,5 @@
 ## 来源
 
 订阅插件基于 [V1ki/dsh-plugin-subscriptions `c58464c`](https://github.com/V1ki/dsh-plugin-subscriptions/commit/c58464c92f86b03ca99e2706d5573f1db8bcf4fb)。内置 bridge 使用其官方后端模块，不另行挂载原 bridge 的客户端。
+
+变更追溯：[CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21](.codex/doc/change-history/CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21.md)

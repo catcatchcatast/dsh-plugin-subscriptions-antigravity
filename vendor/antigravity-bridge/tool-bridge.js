@@ -36,11 +36,16 @@ export const NATIVE_OVERLAPPING_DSH_TOOLS = new Set([
     'list_mcp_resource_templates',
     'read_mcp_resource',
 ]);
+// 变更追溯：CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21；记录：.codex/doc/change-history/CHG-20261212-173300-sidechat-hybrid-context-7a4b9e21.md
+/** Read-only workspace search tools retained on MCP when a session declares no shell tool (`bash`/`pwsh`). */
+const SHELLLESS_FALLBACK_DSH_TOOLS = new Set(['glob', 'grep']);
 /**
  * Filter request tools according to the active engine mode. `bridge` mode keeps
- * every declared DSH tool; `native` mode drops only {@link NATIVE_OVERLAPPING_DSH_TOOLS}
+ * every declared DSH tool; `native`/`hybrid` mode drops {@link NATIVE_OVERLAPPING_DSH_TOOLS}
  * so subagent, team, workflow, skill, UI, goal, schedule, web, and custom DSH
- * plugin tools remain available over the MCP bridge.
+ * plugin tools remain available over the MCP bridge, while preserving `glob`
+ * and `grep` on shell-less read-only sessions (such as side-chat) where `agy`
+ * cannot fall back to `run_command`.
  * @param tools - declared request tools.
  * @param engineMode - active ACP engine mode.
  * @returns tools exposed to the session on the MCP bridge.
@@ -50,7 +55,9 @@ export function filterToolsForEngineMode(tools, engineMode) {
         return [];
     if (engineMode === 'bridge')
         return [...tools];
-    return tools.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name));
+    const hasShellTool = tools.some(tool => tool.name === 'bash' || tool.name === 'pwsh');
+    return tools.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name)
+        || (!hasShellTool && SHELLLESS_FALLBACK_DSH_TOOLS.has(tool.name)));
 }
 function nonEmpty(value) {
     return typeof value === 'string' && value.length > 0 ? value : undefined;
