@@ -6,7 +6,7 @@
  * tools, and redirecting `agy` to a mirrored shadow path via `overwrite`.
  * @module dsh-llm-antigravity-acp/hook-bridge
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 /** Key owned by this plugin inside `<geminiDir>/config/hooks.json`. */
 export const HYBRID_HOOK_NAME = 'dsh-write-run-bridge';
@@ -20,6 +20,9 @@ export const HYBRID_BRIDGE_CONFIG_FILE = 'hook-bridge.json';
 export const HYBRID_INJECT_FLAG_FILE = 'hook-inject.flag';
 /** Max real-file size snapshotted into the shadow mirror before a DSH edit (4 MiB). */
 const MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+/** Max existing-file size read into memory for `write_file(Append=true)` (16 MiB). */
+export const MAX_APPEND_READ_BYTES = 16 * 1024 * 1024;
+const MAX_SYMLINK_HOPS = 16;
 function sanitizeSegment(raw, fallback) {
     const cleaned = raw.trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+|[._]+$/g, '');
     return cleaned.length > 0 ? cleaned.slice(0, 48) : fallback;
@@ -233,6 +236,130 @@ export function cleanupSessionShadow(shadowRoot, sessionTag) {
     }
     catch { /* best-effort */ }
 }
+function resolveSandboxFsPath(rawPath, baseCwd, hops = 0) {
+    if (hops > MAX_SYMLINK_HOPS)
+        return undefined;
+    const candidate = typeof rawPath === 'string' ? rawPath.trim() : '';
+    if (candidate.length === 0)
+        return undefined;
+    let resolved;
+    if (isAbsolute(candidate)) {
+        resolved = resolve(candidate);
+    }
+    else {
+        if (baseCwd === undefined || baseCwd.trim().length === 0)
+            return undefined;
+        resolved = resolve(baseCwd, candidate);
+    }
+    const suffix = [];
+    let cursor = resolved;
+    for (;;) {
+        try {
+            const real = realpathSync(cursor);
+            return suffix.length === 0 ? real : resolve(real, ...suffix);
+        }
+        catch {
+            try {
+                if (lstatSync(cursor).isSymbolicLink()) {
+                    const linkTarget = readlinkSync(cursor);
+                    const resolvedLink = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(cursor), linkTarget);
+                    const combined = suffix.length === 0 ? resolvedLink : resolve(resolvedLink, ...suffix);
+                    return resolveSandboxFsPath(combined, baseCwd, hops + 1);
+                }
+            }
+            catch {
+                // Path entry does not exist; walk up to nearest existing ancestor.
+            }
+            const parent = dirname(cursor);
+            if (parent === cursor) {
+                return suffix.length === 0 ? cursor : resolve(cursor, ...suffix);
+            }
+            suffix.unshift(basename(cursor));
+            cursor = parent;
+        }
+    }
+}
+/**
+ * Safely read an existing file's raw UTF-8 bytes before `write_file(Append=true)`.
+ * Enforces session sandbox boundaries, rejects non-regular/oversized/binary/non-UTF-8
+ * targets, and returns an error on any non-ENOENT read failure so the caller never
+ * degrades to overwriting an existing file with empty content.
+ */
+export function readExistingForAppend(realPath, options = {}) {
+    const sandboxMode = options.sandboxMode ?? 'workspace-write';
+    const workDir = options.workDir;
+    const maxBytes = options.maxBytes ?? MAX_APPEND_READ_BYTES;
+    if (sandboxMode === 'read-only') {
+        return { ok: false, error: 'write_file(Append=true) is not allowed in read-only sandbox mode.' };
+    }
+    if (sandboxMode !== 'danger-full-access') {
+        const rawRoots = Array.isArray(options.writableRoots) && options.writableRoots.length > 0
+            ? options.writableRoots
+            : (typeof workDir === 'string' && workDir.trim().length > 0 ? [workDir] : []);
+        const normalizedRoots = rawRoots
+            .map(root => resolveSandboxFsPath(root, workDir))
+            .filter(root => root !== undefined);
+        const normalizedTarget = resolveSandboxFsPath(realPath, workDir);
+        if (normalizedTarget === undefined
+            || normalizedRoots.length === 0
+            || !normalizedRoots.some(root => isWithinDir(normalizedTarget, root))) {
+            return { ok: false, error: `write_file(Append=true) refused: target path "${realPath}" is outside allowed writable roots.` };
+        }
+    }
+    let st;
+    try {
+        st = lstatSync(realPath);
+    }
+    catch (err) {
+        if (err && typeof err === 'object' && err.code === 'ENOENT') {
+            return { ok: true, existing: '', existed: false, byteLength: 0 };
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: `write_file(Append=true) failed to stat existing file "${realPath}": ${detail}` };
+    }
+    if (st.isSymbolicLink()) {
+        try {
+            st = statSync(realPath);
+        }
+        catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            return { ok: false, error: `write_file(Append=true) refused: cannot follow symbolic link "${realPath}": ${detail}` };
+        }
+    }
+    if (!st.isFile()) {
+        return { ok: false, error: `write_file(Append=true) refused: "${realPath}" is not a regular file.` };
+    }
+    if (st.size > maxBytes) {
+        return {
+            ok: false,
+            error: `write_file(Append=true) refused: existing file "${realPath}" is ${st.size} bytes, exceeding the ${maxBytes}-byte safe append limit. Use run_command or a script to append to large files.`,
+        };
+    }
+    let buf;
+    try {
+        buf = readFileSync(realPath);
+    }
+    catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: `write_file(Append=true) failed to read existing file "${realPath}": ${detail}` };
+    }
+    if (buf.length > maxBytes) {
+        return {
+            ok: false,
+            error: `write_file(Append=true) refused: existing file "${realPath}" grew to ${buf.length} bytes, exceeding the ${maxBytes}-byte safe append limit.`,
+        };
+    }
+    if (buf.includes(0)) {
+        return { ok: false, error: `write_file(Append=true) refused: existing file "${realPath}" contains binary NUL bytes.` };
+    }
+    try {
+        const existing = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        return { ok: true, existing, existed: true, byteLength: buf.length };
+    }
+    catch {
+        return { ok: false, error: `write_file(Append=true) refused: existing file "${realPath}" is not valid UTF-8.` };
+    }
+}
 /** Snapshot pre-edit file text (if small UTF-8 file exists) so shadow edits match exact lines. */
 export function snapshotPreEditFile(realPath) {
     try {
@@ -268,14 +395,21 @@ export function translateHookCall(toolName, args, workDir, dshSchemas) {
         const schema = dshSchemas.get('write');
         if (schema === undefined)
             return { ok: false, error: 'DSH write tool is not available in this session.' };
-        const pathKey = typeof args.Path === 'string' ? 'Path' : (typeof args.TargetFile === 'string' ? 'TargetFile' : 'Path');
-        const rawPath = String(args.Path ?? args.TargetFile ?? args.path ?? '').trim();
+        const pathKey = toolName === 'write_to_file' || (typeof args.TargetFile === 'string' && typeof args.Path !== 'string')
+            ? 'TargetFile'
+            : 'Path';
+        const rawPath = String(args.Path ?? args.TargetFile ?? args.file_path ?? args.filePath ?? args.path ?? '').trim();
         if (rawPath.length === 0)
             return { ok: false, error: `${toolName} requires a non-empty file path.` };
         const content = String(args.Content ?? args.CodeContent ?? args.content ?? '');
         const realPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(workDir, rawPath);
         const dshPathKey = pickPathProp(schema);
         const append = args.Append === true;
+        const shadowOverwrite = {};
+        if (toolName === 'write_file' && args.Content === undefined)
+            shadowOverwrite.Content = content;
+        if (toolName === 'write_to_file' && args.CodeContent === undefined)
+            shadowOverwrite.CodeContent = content;
         return {
             ok: true,
             call: {
@@ -285,6 +419,7 @@ export function translateHookCall(toolName, args, workDir, dshSchemas) {
                 pathKey,
                 append,
                 ...(append ? { appendContent: content } : {}),
+                ...(Object.keys(shadowOverwrite).length > 0 ? { shadowOverwrite } : {}),
             },
         };
     }
@@ -292,25 +427,58 @@ export function translateHookCall(toolName, args, workDir, dshSchemas) {
         const schema = dshSchemas.get('edit');
         if (schema === undefined)
             return { ok: false, error: 'DSH edit tool is not available in this session.' };
-        const pathKey = typeof args.Path === 'string' ? 'Path' : (typeof args.TargetFile === 'string' ? 'TargetFile' : 'Path');
-        const rawPath = String(args.Path ?? args.TargetFile ?? args.path ?? '').trim();
+        if (toolName === 'edit_file' && (args.Edits !== undefined || args.edits !== undefined)) {
+            return {
+                ok: false,
+                error: 'edit_file does not support batch Edits array in hybrid mode; call edit_file with single Target and Replacement per edit (or use multi_replace_file_content).',
+            };
+        }
+        const pathKey = toolName === 'replace_file_content' || (typeof args.TargetFile === 'string' && typeof args.Path !== 'string')
+            ? 'TargetFile'
+            : 'Path';
+        const rawPath = String(args.Path ?? args.TargetFile ?? args.file_path ?? args.filePath ?? args.path ?? '').trim();
         if (rawPath.length === 0)
             return { ok: false, error: `${toolName} requires a non-empty file path.` };
-        const oldStr = String(args.Target ?? args.TargetContent ?? '');
-        const newStr = String(args.Replacement ?? args.ReplacementContent ?? '');
+        const rawOld = args.Target ?? args.TargetContent ?? args.old_string;
+        if (typeof rawOld !== 'string' || rawOld.length === 0) {
+            return { ok: false, error: `${toolName} requires a non-empty Target (or TargetContent / old_string).` };
+        }
+        const rawNew = args.Replacement ?? args.ReplacementContent ?? args.new_string;
+        if (typeof rawNew !== 'string') {
+            return { ok: false, error: `${toolName} requires a string Replacement (or ReplacementContent / new_string).` };
+        }
         const realPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(workDir, rawPath);
         const dshPathKey = pickPathProp(schema);
-        // `agy` `edit_file` replaces every occurrence; `replace_file_content` replaces all only when `AllowMultiple === true`.
-        const replaceAll = toolName === 'edit_file' ? true : args.AllowMultiple === true;
+        // `agy` `edit_file` replaces every occurrence; `replace_file_content` replaces all only when `AllowMultiple === true` (or aliased `replace_all === true`).
+        const replaceAll = toolName === 'edit_file' ? true : (args.AllowMultiple === true || args.replace_all === true);
         const dshArgs = {
             [dshPathKey]: realPath,
-            old_string: oldStr,
-            new_string: newStr,
+            old_string: rawOld,
+            new_string: rawNew,
             ...(replaceAll && schemaHasProp(schema, 'replace_all') ? { replace_all: true } : {}),
         };
+        const shadowOverwrite = {};
+        if (toolName === 'edit_file') {
+            if (args.Target === undefined)
+                shadowOverwrite.Target = rawOld;
+            if (args.Replacement === undefined)
+                shadowOverwrite.Replacement = rawNew;
+        }
+        else {
+            if (args.TargetContent === undefined)
+                shadowOverwrite.TargetContent = rawOld;
+            if (args.ReplacementContent === undefined)
+                shadowOverwrite.ReplacementContent = rawNew;
+        }
         return {
             ok: true,
-            call: { dshToolName: 'edit', dshArgs, realPath, pathKey },
+            call: {
+                dshToolName: 'edit',
+                dshArgs,
+                realPath,
+                pathKey,
+                ...(Object.keys(shadowOverwrite).length > 0 ? { shadowOverwrite } : {}),
+            },
         };
     }
     if (toolName === 'multi_replace_file_content') {
@@ -318,7 +486,7 @@ export function translateHookCall(toolName, args, workDir, dshSchemas) {
         if (schema === undefined)
             return { ok: false, error: 'DSH edit tool is not available in this session.' };
         const pathKey = typeof args.TargetFile === 'string' ? 'TargetFile' : 'Path';
-        const rawPath = String(args.TargetFile ?? args.Path ?? args.path ?? '').trim();
+        const rawPath = String(args.TargetFile ?? args.Path ?? args.file_path ?? args.filePath ?? args.path ?? '').trim();
         const chunks = Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : [];
         if (rawPath.length === 0 || chunks.length === 0) {
             return { ok: false, error: 'multi_replace_file_content requires TargetFile and non-empty ReplacementChunks.' };
@@ -328,9 +496,9 @@ export function translateHookCall(toolName, args, workDir, dshSchemas) {
         const edits = chunks.map((chunk) => {
             const rec = (chunk && typeof chunk === 'object') ? chunk : {};
             return {
-                old_string: String(rec.TargetContent ?? ''),
-                new_string: String(rec.ReplacementContent ?? ''),
-                ...(rec.AllowMultiple === true && schemaHasProp(schema, 'replace_all') ? { replace_all: true } : {}),
+                old_string: String(rec.TargetContent ?? rec.Target ?? rec.old_string ?? ''),
+                new_string: String(rec.ReplacementContent ?? rec.Replacement ?? rec.new_string ?? ''),
+                ...((rec.AllowMultiple === true || rec.replace_all === true) && schemaHasProp(schema, 'replace_all') ? { replace_all: true } : {}),
             };
         });
         const first = edits[0];
@@ -423,6 +591,7 @@ export function buildHookOverwriteDecision(input) {
         const overwrite = {
             [pathKey]: mirrorPath,
             ...(args.Append === true ? {} : { Overwrite: true }),
+            ...(translated.shadowOverwrite ?? {}),
         };
         return { decision: 'allow', overwrite };
     }
@@ -441,10 +610,16 @@ export function buildHookOverwriteDecision(input) {
         // or fallback to literal Target text so agy's built-in edit succeeds cleanly on the mirror.
         const fallbackSeed = toolName === 'multi_replace_file_content'
             ? (translated.multiEdits ?? []).map(e => e.old_string).join('\n\n')
-            : String(args.Target ?? args.TargetContent ?? '');
+            : String(translated.dshArgs?.old_string ?? args.Target ?? args.TargetContent ?? args.old_string ?? '');
         writeFileSync(mirrorPath, preEditContent ?? fallbackSeed, 'utf8');
         const pathKey = translated.pathKey ?? 'Path';
-        return { decision: 'allow', overwrite: { [pathKey]: mirrorPath } };
+        return {
+            decision: 'allow',
+            overwrite: {
+                [pathKey]: mirrorPath,
+                ...(translated.shadowOverwrite ?? {}),
+            },
+        };
     }
     if (toolName === 'run_command') {
         // If user explicitly denied/cancelled in DSH approval UI, surface clean denial rather than replaying a dummy command.

@@ -20,8 +20,8 @@ import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, 
 import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, envWithProxy, familyForModel, normalizeProxyUrl, pluginHome, proxyUrlFromEnv, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from "./accounts.js";
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./catalog.js";
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS, isNativeFamily } from "./config.js";
-import { bridgeResultText, buildHookOverwriteDecision, cleanupHybridHooks, cleanupSessionShadow, HYBRID_SHADOW_DIR, needsPriorObservationError, prepareHybridHooks, snapshotPreEditFile, syncHookInjectFlag, translateHookCall, } from "./hook-bridge.js";
-import { AcpTurn, idleError, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBridgeToolsMissingFailure, isReanswerFailure, pumpStep, relayNotice, reportsUpstream429, upstreamRequestId } from "./conversation.js";
+import { bridgeResultText, buildHookOverwriteDecision, cleanupHybridHooks, cleanupSessionShadow, HYBRID_SHADOW_DIR, needsPriorObservationError, prepareHybridHooks, readExistingForAppend, snapshotPreEditFile, syncHookInjectFlag, translateHookCall, } from "./hook-bridge.js";
+import { AcpTurn, idleError, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBridgeToolsMissingFailure, isReanswerFailure, isVerificationRequiredFailure, pumpStep, relayNotice, reportsUpstream429, upstreamRequestId, verificationRequiredError } from "./conversation.js";
 import { addBridgeSystemInstruction, bridgeContextBlock, promptTextBytes, BRIDGE_TEXT_BYTES, bridgeSystemIdentity, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, splitReplay, renderFullToolContracts, renderTranscript, replayBudgetBytesForWindow, replayPrompt, splitSystem, } from "./history.js";
 import { labeled } from "./labels.js";
 import { JsonRpcClosedError, JsonRpcRemoteError } from "./jsonrpc.js";
@@ -34,7 +34,7 @@ import { SessionStore } from "./session-store.js";
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from "./slots.js";
 import { AiStreamProxy, canWrapUpstreamProxy } from "./stream-proxy.js";
 import { answerPermission as decidePermission, boundBridgeContent, bridgeTextBudgetBytes, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, sanitizeMcpToolArguments, stripAgentToolPrefix, toBridgeTools, validateRequiredToolArguments, } from "./tool-bridge.js";
-import { detectUsageSource, hasMissingBridgeToolDeclaration, hasUnknownBridgeToolStep, isGemini4Flagship, peekUsageCursors, pruneOrphanConversationDbs, readGenUsageAfter, readModelStepTail, readModelStepsAfter, removeSessionDbFiles, sessionDbPath, workerMissedExperiments, } from "./usage-db.js";
+import { detectUsageSource, hasMissingBridgeToolDeclaration, hasUnknownBridgeToolStep, isGemini4Flagship, peekUsageCursors, pruneOrphanConversationDbs, readGenUsageAfter, readModelStepTail, readModelStepsAfter, readVerificationNotice, removeSessionDbFiles, sessionDbPath, workerMissedExperiments, } from "./usage-db.js";
 import { delay, digest, KeyedMutex } from "./util.js";
 // The tool-bridge helpers stay importable from this module for existing consumers.
 export { boundBridgeContent, boundBridgeToolText, bridgeTextBudgetBytes, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, MAX_TOOL_RESULT_PAGE_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, pageUtf8Text, READ_TOOL_RESULT, READ_TOOL_RESULT_NAME, resolveActiveToolSchemas, } from "./tool-bridge.js";
@@ -1972,16 +1972,21 @@ export class AntigravityRuntime {
         };
         let dshResult;
         if (callSpec.append === true && callSpec.realPath !== undefined) {
-            // DSH `write` replaces the entire file; merge existing content before writing.
-            let existing = preEditContent ?? '';
-            if (preEditContent === undefined && existsSync(callSpec.realPath)) {
-                const readRes = await observeViaDshRead(callSpec.realPath);
-                if (readRes !== undefined && readRes.isError !== true)
-                    existing = bridgeResultText(readRes);
+            // DSH `write` replaces the entire file; read raw UTF-8 bytes under session sandbox
+            // constraints and fail closed on any read/size/encoding error so we never wipe or
+            // contaminate an existing file with formatted `read` output.
+            const existingRead = readExistingForAppend(callSpec.realPath, {
+                sandboxMode: conv.sandboxMode,
+                writableRoots: conv.writableRoots,
+                workDir,
+            });
+            if (!existingRead.ok) {
+                return { decision: 'deny', reason: existingRead.error };
             }
-            const nextArgs = { ...callSpec.dshArgs, content: `${existing}${callSpec.appendContent ?? ''}` };
+            const nextArgs = { ...callSpec.dshArgs, content: `${existingRead.existing}${callSpec.appendContent ?? ''}` };
             dshResult = await runDshTool(callSpec.dshToolName, nextArgs);
             if (dshResult.isError === true && needsPriorObservationError(bridgeResultText(dshResult))) {
+                // Satisfy DSH `fs-observation-policy` only; never merge formatted `read` text into `content`.
                 await observeViaDshRead(callSpec.realPath);
                 dshResult = await runDshTool(callSpec.dshToolName, nextArgs);
             }
@@ -2476,6 +2481,34 @@ export class AntigravityRuntime {
                 recordUsage: (usage, steps) => {
                     this.lastTurn = { model: options.model, effort, steps, ...usage !== undefined ? { usage } : {}, at: new Date().toISOString() };
                 },
+                enrichAgentFailure: async (failure) => {
+                    if (!isVerificationRequiredFailure(failure))
+                        return failure;
+                    const dbPath = conv.sessionId !== undefined ? sessionDbPath(slot.layout.geminiDir, conv.sessionId) : undefined;
+                    const notice = dbPath !== undefined && existsSync(dbPath)
+                        ? readVerificationNotice(dbPath, conv.stepCursor, turn.idleRecovery.startedAt)
+                        : undefined;
+                    this.host.log.warn(`antigravity-acp: upstream 403 VALIDATION_REQUIRED on account "${slot.layout.id}" (${options.model})${notice?.traceId ? ` trace=${notice.traceId}` : ''}`);
+                    return verificationRequiredError({
+                        ...(notice ?? {}),
+                        accountId: slot.layout.id,
+                    });
+                },
+                detectEmptyTurnFailure: async () => {
+                    if (conv.sessionId === undefined)
+                        return undefined;
+                    const dbPath = sessionDbPath(slot.layout.geminiDir, conv.sessionId);
+                    if (!existsSync(dbPath))
+                        return undefined;
+                    const notice = readVerificationNotice(dbPath, conv.stepCursor, turn.idleRecovery.startedAt);
+                    if (notice === undefined)
+                        return undefined;
+                    this.host.log.warn(`antigravity-acp: upstream 403 VALIDATION_REQUIRED (empty turn) on account "${slot.layout.id}" (${options.model})${notice.traceId ? ` trace=${notice.traceId}` : ''}`);
+                    return verificationRequiredError({
+                        ...notice,
+                        accountId: slot.layout.id,
+                    });
+                },
                 verifyEndTurn: async () => {
                     if (conv.sessionId === undefined)
                         return 'ok';
@@ -2652,6 +2685,22 @@ export class AntigravityRuntime {
                 this.clearPendingHookInjections(conv);
                 const keepPersisted = conv.dshSessionId !== undefined && this.sessions.get(conv.dshSessionId) !== undefined;
                 await this.resetSession(conv, keepPersisted, true);
+                throw error;
+            }
+            if (isVerificationRequiredFailure(error)) {
+                // Upstream 403 VALIDATION_REQUIRED is an account challenge, not a corrupted ACP
+                // worker/session: preserve the warm session so the user keeps prompt cache once verified.
+                conv.reportedToolCalls.clear();
+                conv.turn = undefined;
+                this.clearPendingHookInjections(conv);
+                if (conv.process?.alive === true) {
+                    this.persistConversation(conv);
+                }
+                else {
+                    conv.promptGen++;
+                    conv.dirty = true;
+                    this.sessions.forget(conv.dshSessionId);
+                }
                 throw error;
             }
             const failure = mapError(error);

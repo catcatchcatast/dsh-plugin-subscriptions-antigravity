@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.9.14-local.27
+
+- Antigravity bridge（`vendor/antigravity-bridge/hook-bridge.js` / `runtime.js`）修复 `hybrid` 模式下两处文件工具缺陷（P0-2）：
+  - **`write_file(Append=true)` 原字节安全追加**：移除经 DSH `read` 展示文本拼接 `existing` 的旧逻辑，新增 `readExistingForAppend`（上限 `16 MiB`），在读盘前按会话 `sandboxMode` / `writableRoots` 执行符号链接穿透校验；仅真实 `ENOENT` 允许新建空基准，读失败、非普通文件、超限、二进制 NUL 或非 UTF-8 均直接报错中止，绝不降级清空原文件或写脏行号/截断内容；`FS_NOT_OBSERVED` 触发的 `read` 仅用于满足观测门禁。
+  - **`edit_file` 参数名串台容错与 `Edits` 拦截**：对 `edit_file` 误传批量 `Edits` / `edits` 数组直接清晰报错拦截；兼容 `file_path` / `filePath` / `old_string` / `new_string`（及 `replace_file_content` 的 `replace_all`），拦截空/缺失 `Target`（保留 `Replacement: ""` 删除语义），并在影子覆写 `buildHookOverwriteDecision` 中同步补齐规范字段与 `fallbackSeed`。
+- Antigravity bridge（`vendor/antigravity-bridge/usage-db.js` / `conversation.js` / `runtime.js`）透传上游 `HTTP 403 VALIDATION_REQUIRED`（`⚠ Verification Required`）：
+  - `classifyAgentNotice` 拦截独立带 `⚠` 标记的 `Verification Required` 通知（支持跨 chunk 缓冲、不误拦正常正文），读取 `<sessionId>.db` 中对应 `step_type = 17` 诊断信息并严格脱敏（绝不输出含 `plt=` 的一次性登录链接），抛出结构化 `LlmError('AUTH', { status: 403, requestId })` 与中文安全核验指引；在 `worker` 存活时保留热 ACP 会话与缓存。
+- Fix `hybrid` file tools (`hook-bridge.js`, `runtime.js`): replace DSH `read` concatenation in `write_file(Append=true)` with sandbox-checked, size-bounded strict UTF-8 raw-byte reading (`readExistingForAppend`) that fails closed on any non-ENOENT error; support DSH-style `file_path`/`old_string`/`new_string` aliases (backfilling canonical shadow overwrite fields) and reject unsupported batch `Edits` arrays on `edit_file`. Surface upstream Google `HTTP 403 VALIDATION_REQUIRED` (`⚠ Verification Required`) as a structured `AUTH (403)` error with sanitized verification guidance (redacting `plt=` tokens) while preserving the warm ACP session.
+
 ## 0.9.14-local.26
 
 - Antigravity bridge（`vendor/antigravity-bridge/history.js` / `index.js` / `tool-bridge.js`）修复 `hybrid` / `native` 模式下侧边聊天（`@lonejade/dsh-side-chat`）丢失主对话上下文及无法检索工作区目录的问题：

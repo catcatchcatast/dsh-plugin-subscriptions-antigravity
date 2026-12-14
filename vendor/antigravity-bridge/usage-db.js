@@ -502,6 +502,76 @@ export function lastGenerationError(dbPath, sinceMs) {
     return undefined;
 }
 /**
+ * Parse sanitized Google `VALIDATION_REQUIRED` (HTTP 403 PERMISSION_DENIED) metadata
+ * from an `agy` `step_type = 17` `step_payload` buffer. Never returns sensitive `plt=`
+ * sign-in tokens or raw `validation_url` strings.
+ * @param payload - raw `step_payload` bytes from `steps`.
+ * @returns structured non-secret diagnostic details, or undefined if unrelated.
+ */
+export function parseVerificationPayload(payload) {
+    if (!(payload instanceof Uint8Array) || payload.length === 0)
+        return undefined;
+    const text = Buffer.from(payload).toString('utf8');
+    const isValidation = /\bVALIDATION_REQUIRED\b/.test(text)
+        || (/Verification Required/i.test(text) && /\b(?:PERMISSION_DENIED|403|Verify your account)\b/i.test(text));
+    if (!isValidation)
+        return undefined;
+    const reason = /\bVALIDATION_REQUIRED\b/.test(text) ? 'VALIDATION_REQUIRED' : 'PERMISSION_DENIED';
+    const domain = /"domain"\s*:\s*"([A-Za-z0-9.-]{3,120})"/.exec(text)?.[1] ?? 'cloudcode-pa.googleapis.com';
+    const rawMsg = /"validation_error_message"\s*:\s*"([^"\r\n]{1,200})"/.exec(text)?.[1]
+        ?? /(PERMISSION_DENIED\s*\(code\s*403\):\s*[^\r\n"\\]{1,200})/.exec(text)?.[1];
+    const upstreamMessage = rawMsg !== undefined
+        ? rawMsg.replace(/https?:\/\/\S+/gi, '').replace(/plt=[^\s&"\\]+/gi, 'plt=[REDACTED]').trim()
+        : undefined;
+    const learnMoreUrl = /"validation_learn_more_url"\s*:\s*"(https:\/\/support\.google\.com\/[^"\s\\]{1,200})"/.exec(text)?.[1];
+    const traceId = /X-Cloudaicompanion-Trace-Id["']?\s*:\s*\[\s*["']([0-9a-fA-F_-]{6,64})["']/i.exec(text)?.[1]
+        ?? /\bTraceID:\s*(0x[0-9a-fA-F]{6,64}|[0-9a-fA-F_-]{6,64})/i.exec(text)?.[1];
+    return {
+        status: 403,
+        reason,
+        domain,
+        ...(upstreamMessage ? { upstreamMessage } : {}),
+        ...(learnMoreUrl ? { learnMoreUrl } : {}),
+        ...(traceId ? { traceId } : {}),
+    };
+}
+/**
+ * Inspect recent `step_type = 17` rows in `<sessionId>.db` after `afterStepIdx` for
+ * an upstream `403 VALIDATION_REQUIRED` notice written during the current turn.
+ * @param dbPath - path to `<sessionId>.db`.
+ * @param afterStepIdx - step index cursor pinned at turn start.
+ * @param sinceMs - turn start timestamp in epoch milliseconds (optional).
+ * @returns sanitized verification notice details, or undefined when absent.
+ */
+export function readVerificationNotice(dbPath, afterStepIdx = -1, sinceMs = 0) {
+    const Database = loadDatabaseSync();
+    if (!Database || !existsSync(dbPath))
+        return undefined;
+    try {
+        const db = new Database(dbPath, { readOnly: true, timeout: 100 });
+        try {
+            const rows = db.prepare('SELECT idx, metadata, step_payload FROM steps WHERE step_type = 17 AND idx > ? ORDER BY idx DESC LIMIT 6').all(afterStepIdx);
+            for (const row of rows) {
+                if (sinceMs > 0) {
+                    const timestamp = bytesField(row.metadata, 1);
+                    const seconds = timestamp && parseSecondsAndNanos(timestamp, true);
+                    if (seconds !== undefined && seconds * 1000 < sinceMs - 2_000)
+                        break;
+                }
+                const parsed = parseVerificationPayload(row.step_payload);
+                if (parsed !== undefined) {
+                    return { idx: Number(row.idx), ...parsed };
+                }
+            }
+        }
+        finally {
+            db.close();
+        }
+    }
+    catch { /* Older agy versions or busy DB: fall back to stream-only notice. */ }
+    return undefined;
+}
+/**
  * Read the current maximum completed model-step index (`step_type = 15, status = 3`).
  * @param dbPath - path to `<sessionId>.db`.
  * @returns maximum step `idx`, or `-1` when absent or empty.

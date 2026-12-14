@@ -41,6 +41,9 @@ const NETWORK_ISSUE_HEAD = 'there was a network issue connecting to the server, 
 const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right now, please try again in a minute.';
 const RESOURCE_WARNING = 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute';
+/** Standalone warning notice agy streams when upstream returns HTTP 403 VALIDATION_REQUIRED. */
+const VERIFICATION_REQUIRED_HEAD = 'verification required';
+const DEFAULT_VALIDATION_LEARN_MORE_URL = 'https://support.google.com/accounts?p=al_alert';
 /** Collapse agy's warning mark and line breaks so the notice can be recognized across chunks. */
 function noticeText(raw) {
     return raw.replace(/⚠/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -125,6 +128,15 @@ export function classifyAgentNotice(raw, final = false) {
             return { kind: 'upstream-retry', status: 429, message: RESOURCE_WARNING };
         if (!final && expected.startsWith(text))
             return { kind: 'hold' };
+        if (text === VERIFICATION_REQUIRED_HEAD) {
+            return (final || raw.trimStart().includes('\n'))
+                ? { kind: 'verification-required', message: raw.trim() }
+                : { kind: 'hold' };
+        }
+        if (/^verification required\s*[:(-].*(?:verify your account|permission_denied|validation_required|\b403\b)/i.test(text))
+            return { kind: 'verification-required', message: raw.trim() };
+        if (!final && VERIFICATION_REQUIRED_HEAD.startsWith(text))
+            return { kind: 'hold' };
     }
     const network = matchTerminalNotice(raw, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final);
     if (network !== undefined)
@@ -199,6 +211,34 @@ export function bridgeToolsMissingError() {
 /** Whether `error` was raised by {@link bridgeToolsMissingError}. */
 export function isBridgeToolsMissingFailure(error) {
     return typeof error === 'object' && error !== null && error[BRIDGE_TOOLS_MISSING] === true;
+}
+const VERIFICATION_REQUIRED = Symbol('verificationRequired');
+/**
+ * Structured AUTH (403) failure surfaced when Google Antigravity returns
+ * `PERMISSION_DENIED / VALIDATION_REQUIRED` (`⚠ Verification Required`).
+ * Keeps sensitive `plt=` URLs out of chat transcripts and logs while providing
+ * actionable account verification guidance.
+ */
+export function verificationRequiredError(details = {}) {
+    const status = details.status ?? 403;
+    const reason = details.reason ?? 'VALIDATION_REQUIRED';
+    const domain = details.domain ?? 'cloudcode-pa.googleapis.com';
+    const upstreamMsg = details.upstreamMessage ? `（${details.upstreamMessage}）` : '';
+    const accountPart = details.accountId ? `账号槽位 ${details.accountId} ` : '';
+    const tracePart = details.traceId ? ` [TraceID: ${details.traceId}]` : '';
+    const learnMore = details.learnMoreUrl ?? DEFAULT_VALIDATION_LEARN_MORE_URL;
+    const message = labeled('AUTH', `Google Antigravity 上游返回 HTTP ${status} PERMISSION_DENIED (${reason})：${accountPart}需要完成 Google 账号安全验证${upstreamMsg}（${domain}）。请在浏览器登录对应 Google 账号或打开 Antigravity 完成安全核验（参考：${learnMore}），验证通过后发送“继续”即可复用当前会话缓存。${tracePart}`);
+    const facts = {
+        status,
+        ...(details.traceId !== undefined ? { requestId: ProviderRequestId(details.traceId) } : {}),
+    };
+    const error = new LlmError(message, 'AUTH', facts);
+    error[VERIFICATION_REQUIRED] = true;
+    return error;
+}
+/** Whether `error` was raised by {@link verificationRequiredError}. */
+export function isVerificationRequiredFailure(error) {
+    return typeof error === 'object' && error !== null && error[VERIFICATION_REQUIRED] === true;
 }
 export function idleError(message) {
     if ('fromFailure' in LlmError && typeof LlmError.fromFailure === 'function')
@@ -594,6 +634,11 @@ export class AcpTurn {
             this.retryNotices++;
             return;
         }
+        if (verdict.kind === 'verification-required') {
+            this.retryNotices++;
+            this.agentFailure = verificationRequiredError();
+            return;
+        }
         if (verdict.kind === 'error') {
             this.retryNotices++;
             this.agentFailure = new LlmError(labeled(verdict.code, verdict.message), verdict.code);
@@ -632,6 +677,11 @@ export class AcpTurn {
             if (AGENT_RETRY_NOTICE.test(held))
                 this.idleRecovery.notice = { time: Date.now(), message: held };
             this.retryNotices++;
+            return '';
+        }
+        if (verdict.kind === 'verification-required') {
+            this.retryNotices++;
+            this.agentFailure = verificationRequiredError();
             return '';
         }
         if (verdict.kind === 'error') {
@@ -846,7 +896,10 @@ export async function* pumpStep(turn, host, signal) {
                     heldZeroThoughtText = '';
                     turn.finished = true;
                     yield* close();
-                    throw turn.agentFailure;
+                    const failure = host.enrichAgentFailure !== undefined
+                        ? await host.enrichAgentFailure(turn.agentFailure)
+                        : turn.agentFailure;
+                    throw failure;
                 }
                 const stop = event.result.stopReason;
                 if (stop === 'max_tokens' && turn.continuations < host.maxContinuations) {
@@ -925,6 +978,11 @@ export async function* pumpStep(turn, host, signal) {
                 if (usage !== undefined)
                     yield { type: 'usage', usage };
                 if (stop === 'end_turn' && !turn.produced) {
+                    const silentFailure = host.detectEmptyTurnFailure !== undefined
+                        ? await host.detectEmptyTurnFailure()
+                        : undefined;
+                    if (silentFailure !== undefined)
+                        throw silentFailure;
                     throw new LlmError(labeled('EMPTY_RESPONSE', 'Antigravity ended the turn without visible output'), 'EMPTY_RESPONSE');
                 }
                 switch (stop) {
