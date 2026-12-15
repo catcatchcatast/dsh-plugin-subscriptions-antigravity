@@ -156,17 +156,19 @@ export function requiredImageOffloadCount(messages: readonly TranslatableMessage
 export function imageRequestTarget(
   ref: { width: number; height: number; bytes?: number },
   limit: ImageRequestLimit,
-): { width: number; height: number; maxPixels: number; maxBytes: number } | undefined {
-  const maxBytes = limit.softBytes === undefined ? limit.maxBytes : Math.min(limit.maxBytes, limit.softBytes)
+): { width: number; height: number; maxPixels: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number } | undefined {
+  const maxImageBytes = limit.maxBytes
+  const imageTargetBytes = limit.softBytes === undefined ? limit.maxBytes : Math.min(limit.maxBytes, limit.softBytes)
+  const maxBytes = imageTargetBytes
   const longEdge = Math.max(ref.width, ref.height)
   if (!(longEdge > limit.maxEdge)) {
     if (limit.softBytes === undefined || !(ref.bytes !== undefined && ref.bytes > maxBytes)) return undefined
-    return { width: ref.width, height: ref.height, maxPixels: ref.width * ref.height, maxBytes }
+    return { width: ref.width, height: ref.height, maxPixels: ref.width * ref.height, maxBytes, maxImageBytes, imageTargetBytes }
   }
   const short = (edge: number): number => Math.max(1, Math.floor(edge * limit.maxEdge / longEdge))
   const width = ref.width >= ref.height ? limit.maxEdge : short(ref.width)
   const height = ref.width >= ref.height ? short(ref.height) : limit.maxEdge
-  return { width, height, maxPixels: width * height, maxBytes }
+  return { width, height, maxPixels: width * height, maxBytes, maxImageBytes, imageTargetBytes }
 }
 
 /**

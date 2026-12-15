@@ -183,7 +183,13 @@ export function apply(ctx, config, resolveChildEnv = env => env) {
             return undefined;
         const ref = block.attachment;
         try {
-            const image = await store.readImageRequest(ref, { width: ref.width, height: ref.height, maxBytes: REQUEST_IMAGE_MAX_BYTES });
+            const image = await store.readImageRequest(ref, {
+                width: ref.width,
+                height: ref.height,
+                maxBytes: REQUEST_IMAGE_MAX_BYTES,
+                maxImageBytes: REQUEST_IMAGE_MAX_BYTES,
+                imageTargetBytes: REQUEST_IMAGE_MAX_BYTES,
+            });
             return { data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
         }
         catch (error) {
