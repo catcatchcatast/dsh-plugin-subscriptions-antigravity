@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.9.14-local.32
+
+- **彻底防止坏图/缺附件卡死会话（含纯内存 PNG 无损自愈）**（`src/translate/resolved.ts`、`vendor/antigravity-bridge/index.js`、`src/providers/codex-websocket.ts`）：
+  - 发送前对 PNG 附件执行零外部依赖的 chunk 与 CRC32 校验（健康 PNG 走快速直通路径，零解压开销）；针对 `draw.io` 导出 `.drawio.png` 等常见异常（`zTXt` 元数据块 CRC 错误或末尾 `IEND` 被截断而 `IHDR`/`IDAT` 像素流完好），自动在内存中剔除坏辅助块、校验 `IDAT` 解压完整并补齐标准 12 字节 `IEND` 后正常发给 Codex / Claude / Grok / Copilot / Antigravity（直接解救卡死的 `session-511fffb2`）；
+  - 对真正截断/无法解码的 PNG、截断 JPEG/WebP、0 字节图片或底层 `readImage` 读取报错的缺失附件，仅将该图片块安全降级为文本占位符，绝不阻断或卡死整条会话；同时 Codex WebSocket 将 `400` / `could not parse image` 归类为不可重试的 `HTTP_400`，杜绝 10 次重试死循环。
+- **修复 Codex WebSocket 正在流式吐字时被 `account_cleared` 中途强杀（`STREAM_CLOSED`）**（`src/providers/codex-websocket.ts`）：
+  - `CodexWebSocketPool.clearAccount()`（由刷新模型目录/设置变更触发）遇到正在流式输出的 `inUse` 连接时，仅将其从连接池摘除（保证后续请求绝不复用），不再向活跃流发送 `code=1000 account_cleared` 强行断连，待本轮完成后由 `release()` 自动关闭（解决 `session-0a1e9ecd` 第 129 轮第 30 步中途断流）。
+- Prevent corrupt/missing images from bricking sessions and protect active Codex WebSocket streams from mid-turn `account_cleared` eviction (`resolved.ts`, `vendor/antigravity-bridge/index.js`, `codex-websocket.ts`): repair malformed PNGs (e.g. draw.io bad-CRC `zTXt` / truncated `IEND`) in memory, degrade undecodable PNG/truncated JPEG/WebP/empty/unreadable attachments to single-block text placeholders, classify bad-image WS errors as non-retryable `HTTP_400`, and detach (rather than force-close) in-flight Codex WebSockets on `clearAccount()`.
+
 ## 0.9.14-local.31
 
 - **加固 Antigravity `agy` Worker 实验/模型初始化校验，严禁放行无 MCP 的残缺 Worker，且 `session/load` 瞬态失败绝不误毁原会话缓存**（`vendor/antigravity-bridge/usage-db.js` / `runtime.js`）：

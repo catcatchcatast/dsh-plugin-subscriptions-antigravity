@@ -9,6 +9,7 @@
  * @module dsh-llm-antigravity-acp
  */
 import { homedir } from 'node:os';
+import { crc32, inflateSync } from 'node:zlib';
 import { accountVisibleModels } from "./accounts.js";
 import { AntigravityAdapter } from "./adapter.js";
 import { FALLBACK_MODELS } from "./catalog.js";
@@ -36,6 +37,70 @@ function storedConfig(config) {
     return out;
 }
 const REQUEST_IMAGE_MAX_BYTES = 7 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+const PNG_SAFE_DISPLAY_CHUNKS = new Set(['PLTE', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'pHYs', 'bKGD', 'sBIT']);
+function sanitizePngBytes(input) {
+    const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+    if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE))
+        return { ok: true, data: buf, repaired: false };
+    let off = 8;
+    let hasIhdr = false;
+    let hasIend = false;
+    let needsRepair = false;
+    const kept = [PNG_SIGNATURE];
+    const idats = [];
+    while (off + 8 <= buf.length) {
+        const len = buf.readUInt32BE(off);
+        const type = buf.subarray(off + 4, off + 8).toString('ascii');
+        const next = off + 12 + len;
+        if (next > buf.length) {
+            needsRepair = true;
+            break;
+        }
+        const crcOk = crc32(buf.subarray(off + 4, off + 8 + len)) === buf.readUInt32BE(off + 8 + len);
+        if (!crcOk)
+            needsRepair = true;
+        if (type === 'IHDR') {
+            if (!crcOk || len !== 13 || hasIhdr)
+                return { ok: false, reason: 'invalid or corrupt PNG IHDR chunk' };
+            hasIhdr = true;
+            kept.push(buf.subarray(off, next));
+        }
+        else if (type === 'IDAT') {
+            if (!crcOk)
+                return { ok: false, reason: 'corrupt PNG IDAT chunk CRC' };
+            idats.push(buf.subarray(off + 8, off + 8 + len));
+            kept.push(buf.subarray(off, next));
+        }
+        else if (type === 'IEND') {
+            if (crcOk && len === 0)
+                hasIend = true;
+            else
+                needsRepair = true;
+            off = next;
+            break;
+        }
+        else if (PNG_SAFE_DISPLAY_CHUNKS.has(type) && crcOk) {
+            kept.push(buf.subarray(off, next));
+        }
+        off = next;
+    }
+    if (off !== buf.length)
+        needsRepair = true;
+    if (!hasIhdr || idats.length === 0)
+        return { ok: false, reason: !hasIhdr ? 'missing PNG IHDR chunk' : 'missing PNG IDAT image data' };
+    if (!needsRepair && hasIend)
+        return { ok: true, data: buf, repaired: false };
+    try {
+        inflateSync(Buffer.concat(idats));
+    }
+    catch (error) {
+        return { ok: false, reason: `truncated or corrupt PNG image stream (${error instanceof Error ? error.message : String(error)})` };
+    }
+    kept.push(PNG_IEND_CHUNK);
+    return { ok: true, data: Buffer.concat(kept), repaired: true };
+}
 /** @param version - stored `configVersion`. @returns whether the file already declares the merged shape. */
 function isCurrentShape(version) {
     return typeof version === 'number' && Number.isFinite(version) && version >= CONFIG_VERSION;
@@ -183,14 +248,34 @@ export function apply(ctx, config, resolveChildEnv = env => env) {
             return undefined;
         const ref = block.attachment;
         try {
-            const image = await store.readImageRequest(ref, {
-                width: ref.width,
-                height: ref.height,
-                maxBytes: REQUEST_IMAGE_MAX_BYTES,
-                maxImageBytes: REQUEST_IMAGE_MAX_BYTES,
-                imageTargetBytes: REQUEST_IMAGE_MAX_BYTES,
-            });
-            return { data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
+            let data;
+            let mimeType;
+            try {
+                const image = await store.readImageRequest(ref, {
+                    width: ref.width,
+                    height: ref.height,
+                    maxBytes: REQUEST_IMAGE_MAX_BYTES,
+                    maxImageBytes: REQUEST_IMAGE_MAX_BYTES,
+                    imageTargetBytes: REQUEST_IMAGE_MAX_BYTES,
+                });
+                data = image.data;
+                mimeType = image.mediaType;
+            }
+            catch (requestError) {
+                if (typeof store.readImage !== 'function')
+                    throw requestError;
+                const stored = await store.readImage(ref);
+                if (stored.data.byteLength > REQUEST_IMAGE_MAX_BYTES)
+                    throw requestError;
+                data = stored.data;
+                mimeType = stored.ref.mediaType;
+            }
+            const sanitized = sanitizePngBytes(data);
+            if (!sanitized.ok) {
+                ctx.logger.warn(`antigravity-acp: skipping unreadable PNG ${ref.attachmentId}: ${sanitized.reason}`);
+                return undefined;
+            }
+            return { data: sanitized.data.toString('base64'), mimeType };
         }
         catch (error) {
             ctx.logger.warn(`antigravity-acp: could not read image ${ref.attachmentId}: ${error instanceof Error ? error.message : String(error)}`);

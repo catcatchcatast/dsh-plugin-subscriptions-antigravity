@@ -6,6 +6,7 @@
  * base64 data.
  */
 
+import { crc32, inflateSync } from 'node:zlib'
 import { llmErrorFromFailure } from '../providers/common.js'
 import * as llm from '@deepseek-ai/dsh-llm'
 import type { CompatibleContentBlock as ContentBlock, CompatibleMessage as Message, LegacyToolResultBlock as ToolResultBlock } from '../compat.js'
@@ -195,6 +196,142 @@ export function offloadedImageAccess(
   }
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+const PNG_SAFE_DISPLAY_CHUNKS = new Set(['PLTE', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'pHYs', 'bKGD', 'sBIT'])
+
+export type PngSanitizeResult =
+  | { ok: true; data: Buffer; repaired: boolean }
+  | { ok: false; reason: string }
+
+/**
+ * Validate and repair malformed PNG buffers (e.g. draw.io `.drawio.png` exports
+ * whose embedded `zTXt` chunk has a bad CRC32 or whose trailing `IEND` chunk is
+ * truncated) before sending them to strict upstream vision decoders.
+ *
+ * Non-PNG buffers (and synthetic test fixtures without the 8-byte PNG header)
+ * pass through unchanged. Already-valid PNGs return on the fast path without
+ * inflating pixel data. Truly truncated/undecodable PNGs return `ok: false` so
+ * the caller can omit only that image instead of bricking the whole session.
+ */
+export function sanitizePngBytes(input: Uint8Array): PngSanitizeResult {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return { ok: true, data: buf, repaired: false }
+  }
+  let off = 8
+  let hasIhdr = false
+  let hasIend = false
+  let needsRepair = false
+  const kept: Buffer[] = [PNG_SIGNATURE]
+  const idats: Buffer[] = []
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off)
+    const type = buf.subarray(off + 4, off + 8).toString('ascii')
+    const next = off + 12 + len
+    if (next > buf.length) {
+      needsRepair = true
+      break
+    }
+    const crcOk = crc32(buf.subarray(off + 4, off + 8 + len)) === buf.readUInt32BE(off + 8 + len)
+    if (!crcOk) {
+      needsRepair = true
+    }
+    if (type === 'IHDR') {
+      if (!crcOk || len !== 13 || hasIhdr) {
+        return { ok: false, reason: 'invalid or corrupt PNG IHDR chunk' }
+      }
+      hasIhdr = true
+      kept.push(buf.subarray(off, next))
+    } else if (type === 'IDAT') {
+      if (!crcOk) {
+        return { ok: false, reason: 'corrupt PNG IDAT chunk CRC' }
+      }
+      idats.push(buf.subarray(off + 8, off + 8 + len))
+      kept.push(buf.subarray(off, next))
+    } else if (type === 'IEND') {
+      if (crcOk && len === 0) {
+        hasIend = true
+      } else {
+        needsRepair = true
+      }
+      off = next
+      break
+    } else if (PNG_SAFE_DISPLAY_CHUNKS.has(type) && crcOk) {
+      kept.push(buf.subarray(off, next))
+    } else if (crcOk) {
+      // Valid ancillary chunk (tEXt/zTXt/iTXt/etc.): kept only on the fast path.
+    }
+    off = next
+  }
+  if (off !== buf.length) {
+    needsRepair = true
+  }
+  if (!hasIhdr || idats.length === 0) {
+    return { ok: false, reason: !hasIhdr ? 'missing PNG IHDR chunk' : 'missing PNG IDAT image data' }
+  }
+  if (!needsRepair && hasIend) {
+    return { ok: true, data: buf, repaired: false }
+  }
+  // Verify the pixel zlib stream actually inflates cleanly before emitting a repaired PNG.
+  try {
+    inflateSync(Buffer.concat(idats))
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return { ok: false, reason: `truncated or corrupt PNG image stream (${detail})` }
+  }
+  kept.push(PNG_IEND_CHUNK)
+  return { ok: true, data: Buffer.concat(kept), repaired: true }
+}
+
+const JPEG_EOI = Buffer.from([0xff, 0xd9])
+
+/**
+ * Validate and repair image bytes across common formats before sending them to
+ * upstream vision decoders. Synthetic non-magic buffers pass through unchanged;
+ * genuinely corrupt/truncated or empty images return `ok: false` so only that
+ * image block is omitted instead of permanently bricking the session.
+ */
+export function sanitizeImageBytes(input: Uint8Array, _mediaType?: string): PngSanitizeResult {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+  if (buf.length === 0) {
+    return { ok: false, reason: 'empty image buffer (0 bytes)' }
+  }
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return sanitizePngBytes(buf)
+  }
+  // Real JPEG stream (FF D8 FF ...): verify it carries an EOI (FF D9) terminator.
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    if (buf.length < 16 || buf.lastIndexOf(JPEG_EOI) < 2) {
+      return { ok: false, reason: 'truncated JPEG missing EOI marker' }
+    }
+    return { ok: true, data: buf, repaired: false }
+  }
+  // Real WebP RIFF container: verify declared RIFF payload fits within buffer.
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    const declaredTotal = buf.readUInt32LE(4) + 8
+    if (declaredTotal > buf.length) {
+      return { ok: false, reason: `truncated WebP container (declared ${declaredTotal} bytes, got ${buf.length})` }
+    }
+    return { ok: true, data: buf, repaired: false }
+  }
+  return { ok: true, data: buf, repaired: false }
+}
+
+const OMITTABLE_FS_ERROR_CODES = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES', 'EPERM', 'EINVAL'])
+const OMITTABLE_READ_ERROR_PATTERN = /\bENOENT\b|no such file|not found|missing|corrupt|malformed|damaged|truncated|unexpected end|\beof\b|invalid[\s_-]*image|cannot decode|failed to decode|parse image|unsupported image/i
+
+function isOmittableAttachmentReadError(error: unknown): boolean {
+  if (error && typeof error === 'object') {
+    const code = (error as { code?: unknown }).code
+    if (typeof code === 'string' && OMITTABLE_FS_ERROR_CODES.has(code)) {
+      return true
+    }
+  }
+  const detail = error instanceof Error ? error.message : String(error)
+  return OMITTABLE_READ_ERROR_PATTERN.test(detail)
+}
+
 /**
  * Resolve every ImageBlock's attachment reference to inline base64 bytes.
  * Messages without images pass through unchanged. A request carrying an image
@@ -258,12 +395,32 @@ export async function resolveImages(
       return [{ type: 'text', text: format?.(block.attachment, offloadedImageAccess(attachments, mapHostPath, block.attachment))
         ?? `[image omitted to fit request image limits; ${block.attachment.attachmentId}]` }]
     }
-    const { data, mediaType: sentType, ref } = await readForRequest(block.attachment)
+    let loaded: { data: Uint8Array; mediaType: string; ref: ImageAttachmentRef }
+    try {
+      loaded = await readForRequest(block.attachment)
+    } catch (error) {
+      if (signal?.aborted || !isOmittableAttachmentReadError(error)) throw error
+      const detail = error instanceof Error ? error.message : String(error)
+      const label = block.attachment.name ?? block.attachment.attachmentId
+      return [{
+        type: 'text',
+        text: `[image omitted: failed to read attachment (${label}): ${detail}; re-export or regenerate the image to inspect it]`,
+      }]
+    }
+    const { data, mediaType: sentType, ref } = loaded
     const { attachmentId, mediaType, bytes, width, height, name } = ref
+    const sanitized = sanitizeImageBytes(data, sentType)
+    if (!sanitized.ok) {
+      const label = name ?? attachmentId
+      return [{
+        type: 'text',
+        text: `[image omitted: unreadable image (${label}): ${sanitized.reason}; re-export or regenerate the image to inspect it]`,
+      }]
+    }
     const image: ResolvedImagePart = {
       type: 'image',
       mediaType: sentType,
-      dataBase64: Buffer.from(data).toString('base64'),
+      dataBase64: sanitized.data.toString('base64'),
     }
     // Assistant replay metadata is indexed by content block. Adding a helper
     // text block here would shift every later thought signature onto the wrong

@@ -542,20 +542,31 @@ export class CodexWebSocketPool {
   }
 
   /**
-   * Immediately close and drop cached sockets for one account (on logout,
-   * token revocation, or credential death), or all accounts when omitted.
+   * Drop cached sockets for one account (on catalog refresh, logout, token
+   * revocation, or proxy change), or all accounts when omitted.
+   * By default (`forceCloseInUse = false`), an active in-flight stream is only
+   * detached from the pool so it finishes its current turn cleanly without
+   * mid-stream `STREAM_CLOSED` aborts, and `release()` closes it immediately
+   * once complete. Plugin `dispose()` passes `forceCloseInUse = true`.
    */
-  clearAccount(accountKey?: string): void {
+  clearAccount(accountKey?: string, forceCloseInUse = false): void {
     for (const entry of [...this.entries.values()]) {
       if (accountKey === undefined || entry.accountKey === accountKey) {
-        this.evictEntry(entry, 'account_cleared')
+        if (!forceCloseInUse && entry.inUse) {
+          this.clearIdleTimer(entry)
+          if (this.entries.get(entry.key) === entry) {
+            this.entries.delete(entry.key)
+          }
+        } else {
+          this.evictEntry(entry, 'account_cleared')
+        }
       }
     }
   }
 
   /** Tear down every cached socket and idle timer (called on plugin dispose). */
   dispose(): void {
-    this.clearAccount(undefined)
+    this.clearAccount(undefined, true)
   }
 }
 
@@ -609,6 +620,14 @@ export function mapCodexWebSocketErrorEvent(
   }
   if (status === 401 || code === 'unauthorized' || code === 'invalid_api_key' || code === 'token_expired') {
     return new LlmError(message ?? code ?? 'codex API unauthorized', 'AUTH')
+  }
+  if (
+    status === 400
+    || code === 'invalid_request_error'
+    || code === 'invalid_image'
+    || (message !== undefined && /could not parse image|invalid[_\s]+image|unsupported image/i.test(message))
+  ) {
+    return new LlmError(message ?? code ?? 'codex API invalid request', 'HTTP_400')
   }
   if (
     status === 429
