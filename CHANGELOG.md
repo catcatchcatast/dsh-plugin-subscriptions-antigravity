@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.9.14-local.30
+
+- **修复 Antigravity 额度查询因 `SSH_CONNECTION` / `DISPLAY` 覆盖导致系统密钥环失效与超时的问题**（`vendor/antigravity-bridge/quota.js`、`src/client/subscriptions-rpc.ts`）：
+  - 移除 `quota.js` 中会破坏 `agy` 密钥环读取的 `SSH_CONNECTION`、`DISPLAY: ''`、`WAYLAND_DISPLAY: ''`、`CI: 'true'` 环境变量覆盖（仅保留 `NO_BROWSER=1` 及非 Windows 的 `BROWSER=/bin/false`），彻底解决 Windows 凭据管理器跳过与 Ubuntu XFCE 密钥环卡死导致的 45s 超时及前端 `signal timed out`。
+  - 优先调用 `agy 1.6.0+` 原生非交互子命令 `agy usage --json`（未登录时 1 秒快速返回，绝不触发浏览器 OAuth 弹窗）；检测到 `agy 1.5.x`（`unexpected argument "usage"`）时自动记住并无缝回退到 `agy -p /usage --output-format json`。
+  - 将前端 `antigravityQuota` 徽章 RPC 超时从 20s 放宽至 35s，单次 CLI 超时收敛至 25s，避免冷启动首查误触发客户端超时。
+- Fix Antigravity quota timeout (`signal timed out`) on `agy 1.5.x` and `1.6.0+`: stop injecting `SSH_CONNECTION`/`DISPLAY=''`/`WAYLAND_DISPLAY=''`/`CI='true'` in `quota.js` (which broke OS keyring token storage on Windows and Linux desktop), prefer native non-interactive `agy usage --json` on `agy 1.6+` with remembered fallback to `agy -p /usage --output-format json` on `agy 1.5.x`, and raise `antigravityQuota` client RPC timeout to 35s.
+
 ## 0.9.14-local.29
 
 - **Antigravity Bridge 全面兼容 `agy 1.5.x` 与 `1.6.0+`**（`vendor/antigravity-bridge/acp-session.js` / `tool-bridge.js` / `usage-db.js`）：

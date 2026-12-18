@@ -38,7 +38,8 @@ export function createSessionSubscriptionsRpc(rpc: ConnectionHandle['rpc'], sess
         || !['status', 'usage', 'sessionAccount', 'antigravityStatus', 'antigravityQuota'].includes(read)) {
         throw new Error('Session subscription RPC only supports badge reads')
       }
-      const bounded = AbortSignal.any([AbortSignal.timeout(20_000), ...signal ? [signal] : [], ...lifetime ? [lifetime] : []])
+      const timeoutMs = read === 'antigravityQuota' ? 35_000 : 20_000
+      const bounded = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...signal ? [signal] : [], ...lifetime ? [lifetime] : []])
       bounded.throwIfAborted()
       return rpc.call(channel, `${SUBSCRIPTIONS_AUTH_PREFIX}sessionAccount`, {
         ...(payload as Record<string, unknown>), sessionId,

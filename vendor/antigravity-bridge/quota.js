@@ -164,6 +164,7 @@ export class QuotaReader {
     cached = new Map();
     failed = new Map();
     inflight = new Map();
+    supportsUsageSubcommand = true;
     /**
      * @param binary - resolves the official agy executable.
      * @param run - helper command runner.
@@ -302,23 +303,45 @@ export class QuotaReader {
         this.failed.clear();
     }
     async fetch(accountId, env) {
-        // Non-interactive background quota reads must never launch a browser login popup
-        // when a transient token-refresh network error (e.g. TLS handshake timeout) happens.
-        const headlessEnv = {
+        // Block browser popups without overriding DISPLAY/WAYLAND_DISPLAY/SSH_CONNECTION/CI:
+        // setting SSH_CONNECTION switches agy's composite_token_storage away from OS keyring
+        // to empty file storage, and clearing DISPLAY stalls GNOME/XFCE keyring access.
+        const nonBrowserEnv = {
             ...env,
-            DISPLAY: '',
-            WAYLAND_DISPLAY: '',
             NO_BROWSER: '1',
-            CI: 'true',
-            SSH_CONNECTION: env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0',
             ...(process.platform === 'win32' ? {} : { BROWSER: '/bin/false' }),
         };
         let lastError;
         for (let attempt = 0; attempt < 2; attempt++) {
             try {
-                const result = await this.run([this.binary(), '-p', '/usage', '--output-format', 'json'], 45_000, headlessEnv);
-                if (result.code !== 0)
-                    throw new Error(`agy /usage failed (${result.code === null ? 'no exit code' : `exit ${result.code}`})`);
+                let result;
+                let usedSubcommand = false;
+                if (this.supportsUsageSubcommand) {
+                    usedSubcommand = true;
+                    result = await this.run([this.binary(), 'usage', '--json'], 25_000, nonBrowserEnv);
+                    if (result.code !== 0) {
+                        const errText = String(result.stderr || result.stdout || '');
+                        if (/unexpected argument\s+["']?usage["']?|unknown\s+(?:sub)?command.*usage|flag provided but not defined/i.test(errText)) {
+                            // Older agy (1.5.x) lacks the native `agy usage --json` subcommand; remember and fall back.
+                            this.supportsUsageSubcommand = false;
+                            usedSubcommand = false;
+                            result = await this.run([this.binary(), '-p', '/usage', '--output-format', 'json'], 25_000, nonBrowserEnv);
+                        }
+                    }
+                }
+                else {
+                    result = await this.run([this.binary(), '-p', '/usage', '--output-format', 'json'], 25_000, nonBrowserEnv);
+                }
+                if (result.code !== 0) {
+                    const firstLine = String(result.stderr || '').trim().split(/\r?\n/).find(l => l.trim().length > 0);
+                    const detail = firstLine ? `: ${firstLine.slice(0, 180)}` : '';
+                    const err = new Error(`agy ${usedSubcommand ? 'usage' : '/usage'} failed (${result.code === null ? 'no exit code' : `exit ${result.code}`})${detail}`);
+                    if (/please sign in|not logged in|authentication required/i.test(String(result.stderr || ''))) {
+                        lastError = err;
+                        break;
+                    }
+                    throw err;
+                }
                 const snapshot = {
                     status: 'ok',
                     updatedAt: new Date().toISOString(),

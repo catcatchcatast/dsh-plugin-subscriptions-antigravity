@@ -188,8 +188,10 @@ describe('QuotaReader instant disk SWR cache and 15-minute default TTL', () => {
             let resolveSlowFetch;
             let holdSlow = false;
             let lastEnv;
-            const runner = async (_argv, _timeout, env) => {
+            let seenArgvs = [];
+            const runner = async (argv, _timeout, env) => {
                 calls++;
+                seenArgvs.push(argv);
                 lastEnv = env;
                 if (holdSlow) {
                     await new Promise(r => { resolveSlowFetch = r; });
@@ -213,11 +215,11 @@ describe('QuotaReader instant disk SWR cache and 15-minute default TTL', () => {
             assert.equal(snap1.status, 'ok');
             assert.equal(snap1.groups[0].buckets[0].remainingFraction, 0.72);
             assert.equal(calls, 1);
-            assert.equal(lastEnv.DISPLAY, '', 'headless quota read must clear DISPLAY to prevent browser login popups');
-            assert.equal(lastEnv.WAYLAND_DISPLAY, '');
+            assert.deepEqual(seenArgvs[0], ['agy', 'usage', '--json'], 'prefers native non-interactive agy 1.6+ usage subcommand');
+            assert.equal(lastEnv.DISPLAY, ':0', 'must preserve DISPLAY so Linux desktop keyring does not stall');
+            assert.equal(lastEnv.SSH_CONNECTION, undefined, 'must never inject SSH_CONNECTION (breaks OS keyring storage)');
+            assert.equal(lastEnv.CI, undefined);
             assert.equal(lastEnv.NO_BROWSER, '1');
-            assert.equal(lastEnv.CI, 'true');
-            assert.ok(lastEnv.SSH_CONNECTION);
             const diskText = readFileSync(cacheFile, 'utf8');
             assert.ok(!diskText.includes('must-not-persist'));
 
@@ -247,6 +249,33 @@ describe('QuotaReader instant disk SWR cache and 15-minute default TTL', () => {
             const forced = await r2.readFor('default', {}, true);
             assert.equal(forced.groups[0].buckets[0].remainingFraction, 0.41);
             assert.equal(calls, 3);
+
+            // 4) Older agy 1.5.x fallback: unexpected argument "usage" transparently falls back to `-p /usage` and remembers it
+            const legacyArgvs = [];
+            const legacyRunner = async (argv) => {
+                legacyArgvs.push(argv);
+                if (argv[1] === 'usage') {
+                    return { code: 2, stdout: '', stderr: 'Error: unexpected argument "usage".' };
+                }
+                return {
+                    code: 0,
+                    stdout: JSON.stringify({
+                        command: { data: { groups: [{ name: 'Gemini', buckets: [{ id: '5h', window: '5h', remaining_fraction: 0.88, reset_time: '' }] }] } },
+                    }),
+                    stderr: '',
+                };
+            };
+            const rLegacy = new QuotaReader(() => 'agy', legacyRunner, 15 * 60_000, { retryDelayMs: 0 });
+            const leg1 = await rLegacy.readFor('default', {}, true);
+            assert.equal(leg1.status, 'ok');
+            assert.equal(leg1.groups[0].buckets[0].remainingFraction, 0.88);
+            const leg2 = await rLegacy.readFor('default', {}, true);
+            assert.equal(leg2.status, 'ok');
+            assert.deepEqual(legacyArgvs, [
+                ['agy', 'usage', '--json'],
+                ['agy', '-p', '/usage', '--output-format', 'json'],
+                ['agy', '-p', '/usage', '--output-format', 'json'],
+            ], 'remembers legacy fallback without probing `agy usage` repeatedly');
 
             // 4) Transient failure retries once and succeeds; persistent failure keeps prior groups + original updatedAt
             let failCount = 0;
