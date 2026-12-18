@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -10,7 +10,8 @@ import { Config } from '../vendor/antigravity-bridge/config.js';
 import { QuotaReader } from '../vendor/antigravity-bridge/quota.js';
 import { AntigravityRuntime } from '../vendor/antigravity-bridge/runtime.js';
 import { answerPermission, recordReportedToolCall } from '../vendor/antigravity-bridge/tool-bridge.js';
-import { hasMissingBridgeToolDeclaration } from '../vendor/antigravity-bridge/usage-db.js';
+import { hasMissingBridgeToolDeclaration, workerMissedExperiments } from '../vendor/antigravity-bridge/usage-db.js';
+import { digest } from '../vendor/antigravity-bridge/util.js';
 
 function makePermState(overrides = {}) {
     return {
@@ -343,5 +344,119 @@ describe('QuotaReader instant disk SWR cache and 15-minute default TTL', () => {
         assert.equal(slot.state, 'idle');
         assert.equal(slot.error, undefined, 'idle recycle must not leave ACP process stopped on slot.error');
         assert.equal(rt.lastError, undefined, 'idle recycle must not leave ACP process stopped on lastError');
+    });
+});
+
+describe('Worker experiment/model init guard and session/load cache preservation', () => {
+    it('workerMissedExperiments detects FetchAvailableModels/experiments failures and clears when recovered', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'agy-exp-guard-'));
+        try {
+            const frontLog = join(dir, 'acp.log');
+            const sid = 'baac40e1-8630-4033-80d5-a14e787d29ed';
+            writeFileSync(frontLog, [
+                'I1219 00:53:42 front: started worker 8 (pid 2992153)',
+                `I1219 00:53:53 front: session ${sid} served by worker 8`,
+            ].join('\n'), 'utf8');
+
+            // Worker 8 scenario: only FetchAvailableModels failed (no ListExperiments line)
+            writeFileSync(`${frontLog}.2992153`, [
+                'I1219 00:53:42 OAuth: authenticated successfully as user@example.com',
+                'E1219 00:53:53 Failed to poll FetchAvailableModels: net/http: TLS handshake timeout',
+            ].join('\n'), 'utf8');
+            assert.equal(workerMissedExperiments(frontLog, sid), true);
+
+            // Recovery marker clears the failure
+            writeFileSync(`${frontLog}.2992153`, [
+                'I1219 00:53:42 OAuth: authenticated successfully as user@example.com',
+                'E1219 00:53:53 Failed to poll FetchAvailableModels: net/http: TLS handshake timeout',
+                'I1219 00:53:55 Experiments refreshed after login',
+            ].join('\n'), 'utf8');
+            assert.equal(workerMissedExperiments(frontLog, sid), false);
+        }
+        finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('tryResumePersistedSession refuses degraded worker on retry and preserves persisted session index (no session/new rebuild)', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'agy-resume-guard-'));
+        try {
+            const frontLog = join(dir, 'acp.log');
+            const sid = 'baac40e1-8630-4033-80d5-a14e787d29ed';
+            writeFileSync(frontLog, [
+                'I1219 00:55:06 front: started worker 10 (pid 2993491)',
+                `I1219 00:55:35 front: session ${sid} served by worker 10`,
+            ].join('\n'), 'utf8');
+            writeFileSync(`${frontLog}.2993491`, [
+                'I1219 00:55:06 OAuth: authenticated successfully as user@example.com',
+                'E1219 00:55:26 Failed to poll ListExperiments: net/http: TLS handshake timeout',
+            ].join('\n'), 'utf8');
+
+            let forgot = 0;
+            let closed = 0;
+            let loaded = 0;
+            const rt = Object.create(AntigravityRuntime.prototype);
+            rt.sessions = {
+                get: () => ({
+                    acpSessionId: sid,
+                    accountId: 'default',
+                    systemHash: digest('sys'),
+                    knownIds: ['m1'],
+                    issuedIds: [],
+                    advertisedTools: [{ name: 'delegate_on_request', description: '', inputSchema: { type: 'object', properties: {} } }],
+                    knownTools: [['delegate_on_request', 'sig']],
+                    engineMode: 'hybrid',
+                    sessionCwd: '/ws',
+                }),
+                forget: () => { forgot++; },
+            };
+            rt.tenants = new Map();
+            rt.bridge = { url: 'http://127.0.0.1:9999/mcp', forgetTenant: () => {} };
+            rt.host = { config: { provider: 'antigravity' }, log: { warn: () => {}, info: () => {} } };
+            rt.observeSlotCatalog = () => {};
+            rt.answerPermission = async () => ({ outcome: 'cancelled' });
+
+            const proc = {
+                initializeResult: { agentCapabilities: { loadSession: true } },
+                loadSession: async () => { loaded++; return { sessionId: sid, configOptions: [] }; },
+                closeSession: async () => { closed++; },
+            };
+            const slot = { layout: { id: 'default', geminiDir: dir, workspace: '/ws', logFile: frontLog } };
+            const conv = {
+                key: 'dsh-1',
+                dshSessionId: 'dsh-1',
+                purpose: 'main',
+                reportedToolCalls: new Map(),
+                advertisedTools: [],
+                advertisedToolNames: new Set(),
+                knownTools: new Map(),
+            };
+            const messages = [
+                { id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] },
+                { id: 'm2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'follow-up' }] },
+            ];
+            const schemas = [{ name: 'delegate_on_request', description: '', parameters: { type: 'object', properties: {} } }];
+
+            await assert.rejects(
+                () => rt.tryResumePersistedSession(conv, slot, 'hybrid', '/ws', 'sys', messages, schemas, proc),
+                (err) => err?.code === 'TRANSPORT' && /保留原会话缓存/.test(err.message),
+            );
+            assert.equal(loaded, 2, 'retries session/load once before refusing degraded worker');
+            assert.equal(closed, 2, 'closes both degraded workers so no MCP-less prompt is sent');
+            assert.equal(forgot, 0, 'must NOT forget persisted session index on transient experiment/network failure');
+
+            // Genuine missing-session SERVER error still forgets and returns false to allow session/new fallback
+            const missingProc = {
+                initializeResult: { agentCapabilities: { loadSession: true } },
+                loadSession: async () => { throw new Error('conversation not found'); },
+                closeSession: async () => {},
+            };
+            const resumed = await rt.tryResumePersistedSession(conv, slot, 'hybrid', '/ws', 'sys', messages, schemas, missingProc);
+            assert.equal(resumed, false);
+            assert.equal(forgot, 1, 'forgets persisted session only when session itself is genuinely unavailable');
+        }
+        finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 });

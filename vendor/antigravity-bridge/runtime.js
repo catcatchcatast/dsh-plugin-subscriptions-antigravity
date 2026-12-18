@@ -1487,17 +1487,20 @@ export class AntigravityRuntime {
                     _meta: mount.sessionMeta,
                 }, mount.listener, 60_000);
                 const loadedId = result.sessionId || persisted.acpSessionId;
-                if (attempt === 0
-                    && conv.tenantKey !== undefined
+                if (conv.tenantKey !== undefined
                     && conv.advertisedTools.length > 0
                     && workerMissedExperiments(slot.layout.logFile, loadedId)) {
-                    this.host.log.warn(`antigravity-acp: worker for ${loadedId} missed ListExperiments during session/load; retiring worker and retrying once`);
                     await proc.closeSession(loadedId);
                     this.releaseTenant(conv);
                     conv.tenantKey = undefined;
                     conv.tenantSecret = undefined;
-                    await delay(250);
-                    continue;
+                    if (attempt === 0) {
+                        this.host.log.warn(`antigravity-acp: worker for ${loadedId} missed ListExperiments/FetchAvailableModels during session/load; retiring worker and retrying once`);
+                        await delay(250);
+                        continue;
+                    }
+                    this.host.log.warn(`antigravity-acp: worker for ${loadedId} still missed ListExperiments/FetchAvailableModels after retry; closing broken worker while preserving persisted session`);
+                    throw new LlmError(labeled('TRANSPORT', 'agy worker 启动时未能拉取上游实验/模型配置（可能为代理 TLS 握手超时），已关闭异常 worker 并保留原会话缓存，请稍后重试或切换代理节点。'), 'TRANSPORT', { providerRetryAfterMs: 3_000 });
                 }
                 break;
             }
@@ -1522,8 +1525,19 @@ export class AntigravityRuntime {
             conv.sessionCwd = undefined;
             detachBridge(conv, tenant => this.releaseTenant(tenant));
             const failure = mapError(error);
-            if (failure instanceof LlmError && failure.failure.status === 429)
+            const preserveSession = error instanceof LlmError
+                || error instanceof JsonRpcClosedError
+                || (failure instanceof LlmError && (failure.failure.status === 429
+                    || failure.code === 'RATE_LIMIT'
+                    || failure.code === 'QUOTA'
+                    || failure.code === 'TIMEOUT'
+                    || failure.code === 'AUTH'
+                    || failure.code === 'ABORTED'));
+            if (preserveSession) {
+                // Transient/network/experiment failure: keep the persisted session index
+                // intact so retries resume via `session/load` without wiping prompt cache.
                 throw failure;
+            }
             this.sessions.forget(dshId);
             this.host.log.info(`antigravity-acp: session/load unavailable for ${persisted.acpSessionId} (${error instanceof Error ? error.message : String(error)}); falling back to session/new`);
             return false;
@@ -1851,17 +1865,21 @@ export class AntigravityRuntime {
                     mcpServers: mount.mcpServers,
                     _meta: mount.sessionMeta,
                 }, mount.listener, 120_000);
-                if (attempt === 0
-                    && conv.tenantKey !== undefined
+                if (conv.tenantKey !== undefined
                     && conv.advertisedTools.length > 0
                     && workerMissedExperiments(slot.layout.logFile, result.sessionId)) {
-                    this.host.log.warn(`antigravity-acp: worker for ${result.sessionId} missed ListExperiments during session/new; retiring worker and retrying once`);
                     await proc.closeSession(result.sessionId);
+                    removeSessionDbFiles(slot.layout.geminiDir, result.sessionId);
                     this.releaseTenant(conv);
                     conv.tenantKey = undefined;
                     conv.tenantSecret = undefined;
-                    await delay(250);
-                    continue;
+                    if (attempt === 0) {
+                        this.host.log.warn(`antigravity-acp: worker for ${result.sessionId} missed ListExperiments/FetchAvailableModels during session/new; retiring worker and retrying once`);
+                        await delay(250);
+                        continue;
+                    }
+                    this.host.log.warn(`antigravity-acp: worker for ${result.sessionId} still missed ListExperiments/FetchAvailableModels after retry; refusing degraded worker`);
+                    throw new LlmError(labeled('TRANSPORT', 'agy worker 启动时未能拉取上游实验/模型配置（可能为代理 TLS 握手超时），已关闭异常 worker，请稍后重试或切换代理节点。'), 'TRANSPORT', { providerRetryAfterMs: 3_000 });
                 }
                 break;
             }

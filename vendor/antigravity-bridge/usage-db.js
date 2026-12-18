@@ -837,8 +837,12 @@ export function workerMissedExperiments(logFile, sessionId) {
     if (authIdx < 0)
         return false;
     const postAuth = workerTail.slice(authIdx + authMarker.length);
-    return postAuth.includes('Failed to poll ListExperiments')
-        && !postAuth.includes('UseAICodeMendel routing switch changed: false -> true');
+    const missedInit = postAuth.includes('Failed to poll ListExperiments')
+        || postAuth.includes('Failed to refresh experiments after sign-in')
+        || postAuth.includes('Failed to poll FetchAvailableModels');
+    const recoveredInit = postAuth.includes('UseAICodeMendel routing switch changed: false -> true')
+        || postAuth.includes('Experiments refreshed after login');
+    return missedInit && !recoveredInit;
 }
 function asBytes(raw) {
     if (raw instanceof Uint8Array)

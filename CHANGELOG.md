@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.9.14-local.31
+
+- **加固 Antigravity `agy` Worker 实验/模型初始化校验，严禁放行无 MCP 的残缺 Worker，且 `session/load` 瞬态失败绝不误毁原会话缓存**（`vendor/antigravity-bridge/usage-db.js` / `runtime.js`）：
+  - `workerMissedExperiments()` 同步识别 `Failed to poll FetchAvailableModels` 与 `Failed to refresh experiments after sign-in`（避免代理 TLS 超时仅命中模型轮询失败时漏拦，如 Worker 8 现场）。
+  - `session/load` 与 `session/new` 在第 2 次重试后若仍缺失上游实验/模型配置，直接关闭残缺 Worker（`session/new` 同步清理孤儿库）并抛出可重试的 `TRANSPORT` 错误，绝不放行 12 工具无 MCP 的残缺 Worker 污染对话或击穿前缀缓存。
+  - `tryResumePersistedSession()` 捕获 `TRANSPORT` / `TIMEOUT` / `AUTH` / `ABORTED` / `429` 时直接透传错误、**不再调用 `sessions.forget(dshId)` 回退 `session/new`**，确保重试继续走 `session/load` 复用原会话与 KV 前缀缓存。
+- Harden Antigravity worker init-experiment guard and preserve prompt cache on transient `session/load` failures (`usage-db.js`, `runtime.js`): detect `Failed to poll FetchAvailableModels` / `Failed to refresh experiments after sign-in` in `workerMissedExperiments()`, refuse to run degraded workers without MCP after retry by closing them and throwing retryable `TRANSPORT`, and never `forget` persisted sessions or fall back to `session/new` on transient `TRANSPORT`/`TIMEOUT`/`AUTH`/`ABORTED`/`429` errors.
+
 ## 0.9.14-local.30
 
 - **修复 Antigravity 额度查询因 `SSH_CONNECTION` / `DISPLAY` 覆盖导致系统密钥环失效与超时的问题**（`vendor/antigravity-bridge/quota.js`、`src/client/subscriptions-rpc.ts`）：
