@@ -35,7 +35,7 @@ import { DeviceFlowManager, type DeviceAttempt } from './auth/device-flow.js'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readClaudeCodeCredentials, refreshClaudeSynced } from './auth/claude-code-creds.js'
-import { ResetRedemption } from './providers/reset-redemption.js'
+import { ResetRedemption, type ResetConsumeOutcome } from './providers/reset-redemption.js'
 import { BadRequest, registerAuthRpc } from './auth/rpc.js'
 import type {
   AuthController,
@@ -80,6 +80,7 @@ import type { RateLimitConfig } from './providers/rate-limit.js'
 import { DEFAULT_PROMPT_CACHE_TTL } from './translate/anthropic.js'
 import type { PromptCacheTtl } from './translate/anthropic.js'
 import type { HostPathMapper } from './translate/resolved.js'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { accountCatalogStore, catalogStore } from './providers/catalog-store.js'
 import { ClaudeCliVersionCache } from './providers/claude-cli-version.js'
 import type { CliVersion, NpmCliVersionCache } from './providers/npm-cli-version.js'
@@ -93,7 +94,7 @@ import { registerWithAlias } from './tools/registration.js'
 import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
 import { PoolHealthRegistry } from './providers/pool-health.js'
-import { PoolUsageTracker } from './providers/pool-usage.js'
+import { PoolUsageTracker, USAGE_TTL_MS } from './providers/pool-usage.js'
 import {
   CodexAdapter,
   codexFlow,
@@ -433,9 +434,9 @@ export class SubscriptionsAuthController implements AuthController {
     return this.resetRedemption.prepare(account, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
   }
 
-  async consumeReset(account: string, ticket: string, signal: AbortSignal): Promise<void> {
+  async consumeReset(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome> {
     if (!this.resetRedemption) throw new BadRequest('Reset redemption unavailable')
-    await this.resetRedemption.redeem(account, ticket, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
+    return this.resetRedemption.redeem(account, ticket, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
   }
 
   usage(provider: ProviderId, account: string, signal: AbortSignal, force = false): Promise<ProviderUsage> {
@@ -444,7 +445,7 @@ export class SubscriptionsAuthController implements AuthController {
     if (fetcher === undefined) return Promise.resolve({ supported: false })
     if (this.poolUsage === undefined) return fetcher(account, signal).then(snapshot => {
       const fetchedAt = Date.now()
-      return { ...snapshot, fetchedAt, staleAt: fetchedAt + 5 * 60_000 }
+      return { ...snapshot, fetchedAt, staleAt: fetchedAt + USAGE_TTL_MS }
     })
     return this.poolUsage.displaySnapshotFor(provider, account, force)
   }
@@ -713,7 +714,12 @@ export function apply(ctx: Context, config: Config): void {
   ctx.effect(() => () => { restoreConnectAttemptTimeout(previousAttemptTimeout) }, 'dsh-plugin-subscriptions: connect attempt timeout')
   const callAudit = new CallAuditStore()
   const preferences = new ProviderSettingsStore()
-  const codexVersion = new CodexClientVersionCache()
+  const codexVersion = new CodexClientVersionCache(
+    undefined,
+    undefined,
+    undefined,
+    dshHomePath('plugins', 'subscriptions', 'cli-versions.json'),
+  )
   const claudeVersion = new ClaudeCliVersionCache()
   const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
   if (!Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0) {
@@ -1074,7 +1080,9 @@ export function apply(ctx: Context, config: Config): void {
       }
     }
     poolHealth = new PoolHealthRegistry()
-    poolUsage = new PoolUsageTracker(fetcherFor)
+    poolUsage = new PoolUsageTracker(fetcherFor, USAGE_TTL_MS, (provider, account) => {
+      poolHealth?.clearQuotaCooldown(provider, account)
+    })
     const families = async (): Promise<Map<string, PoolDefinition>> => {
       const pools = new Map<string, PoolDefinition>()
       if (autoAccounts) {
@@ -1256,7 +1264,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     async (account, creditId, requestId, signal) => {
       if (!codexTokens) throw new BadRequest('Codex unavailable')
-      await consumeCodexResetCredit(await codexTokens.session(account), creditId, requestId, proxiedFetch, signal)
+      return consumeCodexResetCredit(await codexTokens.session(account), creditId, requestId, proxiedFetch, signal)
     },
     account => poolUsage?.invalidate('codex', account),
   )

@@ -2,6 +2,8 @@
  * Per-account model quota reader using the official `agy /usage` command.
  * @module dsh-llm-antigravity-acp/quota
  */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 /**
  * Whether one window is the weekly (7-day) bucket. Upstream either names the
  * window `weekly` or encodes it in the bucket id (`gemini-weekly`, `3p-7d`), so
@@ -156,6 +158,9 @@ export class QuotaReader {
     binary;
     run;
     ttlMs;
+    cacheFile;
+    onSnapshot;
+    retryDelayMs;
     cached = new Map();
     failed = new Map();
     inflight = new Map();
@@ -163,11 +168,65 @@ export class QuotaReader {
      * @param binary - resolves the official agy executable.
      * @param run - helper command runner.
      * @param ttlMs - cache lifetime.
+     * @param options - optional disk persistence path and snapshot callback.
      */
-    constructor(binary, run, ttlMs) {
+    constructor(binary, run, ttlMs, options = {}) {
         this.binary = binary;
         this.run = run;
         this.ttlMs = ttlMs;
+        this.cacheFile = options.cacheFile;
+        this.onSnapshot = options.onSnapshot;
+        this.retryDelayMs = options.retryDelayMs ?? 1_500;
+        this.loadDiskCache();
+    }
+    /** Load last-known non-secret quota snapshots from disk so UI renders immediately after restart/HMR. */
+    loadDiskCache() {
+        if (!this.cacheFile || !existsSync(this.cacheFile))
+            return;
+        try {
+            const raw = JSON.parse(readFileSync(this.cacheFile, 'utf8'));
+            const accounts = raw?.accounts;
+            if (!accounts || typeof accounts !== 'object')
+                return;
+            for (const [accountId, entry] of Object.entries(accounts)) {
+                if (!entry || typeof entry !== 'object')
+                    continue;
+                const snap = entry;
+                if (snap.status !== 'ok' || !Array.isArray(snap.groups) || typeof snap.updatedAt !== 'string')
+                    continue;
+                const at = Date.parse(snap.updatedAt);
+                this.cached.set(accountId, {
+                    snapshot: {
+                        status: 'ok',
+                        updatedAt: snap.updatedAt,
+                        groups: snap.groups,
+                    },
+                    at: Number.isFinite(at) ? at : 0,
+                });
+            }
+        }
+        catch { /* best-effort cache load */ }
+    }
+    saveDiskCache() {
+        if (!this.cacheFile)
+            return;
+        try {
+            const accounts = {};
+            for (const [accountId, entry] of this.cached.entries()) {
+                if (entry.snapshot.status === 'ok') {
+                    accounts[accountId] = {
+                        status: 'ok',
+                        updatedAt: entry.snapshot.updatedAt,
+                        groups: entry.snapshot.groups,
+                    };
+                }
+            }
+            mkdirSync(dirname(this.cacheFile), { recursive: true });
+            const tmp = `${this.cacheFile}.${process.pid}.${Date.now()}.tmp`;
+            writeFileSync(tmp, JSON.stringify({ version: 1, accounts }, null, 2) + '\n', 'utf8');
+            renameSync(tmp, this.cacheFile);
+        }
+        catch { /* best-effort cache save */ }
     }
     /**
      * Return the cached snapshot of one account without triggering I/O.
@@ -178,10 +237,36 @@ export class QuotaReader {
         return this.cached.get(accountId)?.snapshot;
     }
     /**
+     * Return the cached snapshot only when it is still within `ttlMs`.
+     * @param accountId - account key.
+     * @param now - clock injection.
+     */
+    peekFreshFor(accountId, now = Date.now()) {
+        const hit = this.cached.get(accountId);
+        if (hit === undefined || now - hit.at >= this.ttlMs)
+            return undefined;
+        return hit.snapshot;
+    }
+    /** Start or join a deduplicated fetch for `accountId`. */
+    startFetch(accountId, env) {
+        const running = this.inflight.get(accountId);
+        if (running !== undefined)
+            return running;
+        const pending = this.fetch(accountId, env).finally(() => {
+            if (this.inflight.get(accountId) === pending)
+                this.inflight.delete(accountId);
+        });
+        this.inflight.set(accountId, pending);
+        return pending;
+    }
+    /**
      * Read the quota and entitlement snapshot of one account.
+     * Uses stale-while-revalidate when `!force`: returns any cached snapshot
+     * immediately and refreshes in the background once past `ttlMs`, so UI
+     * never blocks waiting for `agy -p /usage` after initial warm-up.
      * @param accountId - account the snapshot belongs to.
      * @param env - environment that selects that account's credential store.
-     * @param force - bypass the cache.
+     * @param force - bypass the cache and wait for a live read.
      * @returns the snapshot; failures resolve as `status: 'error'`.
      */
     async readFor(accountId, env, force = false) {
@@ -191,11 +276,19 @@ export class QuotaReader {
             return hit.snapshot;
         const failHit = this.failed.get(accountId);
         const failTtlMs = Math.min(30_000, this.ttlMs);
+        if (!force && hit !== undefined) {
+            if (failHit === undefined || now - failHit.at >= failTtlMs) {
+                void this.startFetch(accountId, env).catch(() => undefined);
+            }
+            return hit.snapshot;
+        }
         if (!force && failHit !== undefined && now - failHit.at < failTtlMs)
             return failHit.snapshot;
-        const running = this.inflight.get(accountId);
-        if (!force && running !== undefined)
-            return running;
+        if (!force) {
+            const running = this.inflight.get(accountId);
+            if (running !== undefined)
+                return running;
+        }
         const pending = this.fetch(accountId, env).finally(() => {
             if (this.inflight.get(accountId) === pending)
                 this.inflight.delete(accountId);
@@ -209,28 +302,55 @@ export class QuotaReader {
         this.failed.clear();
     }
     async fetch(accountId, env) {
-        try {
-            const result = await this.run([this.binary(), '-p', '/usage', '--output-format', 'json'], 45_000, env);
-            if (result.code !== 0)
-                throw new Error(`agy /usage failed (${result.code === null ? 'no exit code' : `exit ${result.code}`})`);
-            const snapshot = {
-                status: 'ok',
-                updatedAt: new Date().toISOString(),
-                groups: parseUsage(result.stdout),
-            };
-            this.failed.delete(accountId);
-            this.cached.set(accountId, { snapshot, at: Date.now() });
-            return snapshot;
+        // Non-interactive background quota reads must never launch a browser login popup
+        // when a transient token-refresh network error (e.g. TLS handshake timeout) happens.
+        const headlessEnv = {
+            ...env,
+            DISPLAY: '',
+            WAYLAND_DISPLAY: '',
+            NO_BROWSER: '1',
+            CI: 'true',
+            SSH_CONNECTION: env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0',
+            ...(process.platform === 'win32' ? {} : { BROWSER: '/bin/false' }),
+        };
+        let lastError;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                const result = await this.run([this.binary(), '-p', '/usage', '--output-format', 'json'], 45_000, headlessEnv);
+                if (result.code !== 0)
+                    throw new Error(`agy /usage failed (${result.code === null ? 'no exit code' : `exit ${result.code}`})`);
+                const snapshot = {
+                    status: 'ok',
+                    updatedAt: new Date().toISOString(),
+                    groups: parseUsage(result.stdout),
+                };
+                this.failed.delete(accountId);
+                this.cached.set(accountId, { snapshot, at: Date.now() });
+                this.saveDiskCache();
+                try {
+                    this.onSnapshot?.(accountId, snapshot);
+                }
+                catch { /* best-effort listener */ }
+                return snapshot;
+            }
+            catch (error) {
+                lastError = error;
+                if (attempt === 0 && this.retryDelayMs > 0) {
+                    await new Promise(resolve => {
+                        const t = setTimeout(resolve, this.retryDelayMs);
+                        t.unref?.();
+                    });
+                }
+            }
         }
-        catch (error) {
-            const snapshot = {
-                status: 'error',
-                updatedAt: new Date().toISOString(),
-                groups: this.cached.get(accountId)?.snapshot.groups ?? [],
-                error: error instanceof Error ? error.message : String(error),
-            };
-            this.failed.set(accountId, { snapshot, at: Date.now() });
-            return snapshot;
-        }
+        const prior = this.cached.get(accountId)?.snapshot;
+        const snapshot = {
+            status: 'error',
+            updatedAt: prior?.updatedAt ?? new Date().toISOString(),
+            groups: prior?.groups ?? [],
+            error: lastError instanceof Error ? lastError.message : String(lastError),
+        };
+        this.failed.set(accountId, { snapshot, at: Date.now() });
+        return snapshot;
     }
 }

@@ -114,6 +114,50 @@ test('codex: tool controls and orphan-call repair coexist for every tools shape'
   }
 })
 
+test('codex: relocates generated DSH SDK fence to developer input prefix for gpt-6.3-astra', () => {
+  const sdk = [
+    'Program-only SDK bindings:',
+    '',
+    '```ts',
+    'type JsonValue = string | number | boolean | null',
+    'interface ToolArgsMap {',
+    '  echo: Record<string, never>',
+    '}',
+    'interface ToolOutputMap {',
+    '  echo: JsonValue',
+    '}',
+    'declare const tools: {',
+    '  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;',
+    '}',
+    '```',
+  ].join('\n')
+  const instructions = `Policy header.\n\n${sdk}\n\nPolicy footer.`
+  const input = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }]
+  const astraOptions: GenerateOptions = { ...options(), provider: 'codex', model: 'gpt-6.3-astra' }
+
+  const relocated = codexRequestBody(astraOptions, { instructions, input }, false)
+  assert.equal(relocated.instructions, 'Policy header.\n\n\n\nPolicy footer.')
+  assert.deepEqual(relocated.input, [
+    { role: 'developer', content: [{ type: 'input_text', text: sdk }] },
+    ...input,
+  ])
+
+  const otherModel = codexRequestBody({ ...astraOptions, model: 'gpt-5.4' }, { instructions, input }, false)
+  assert.equal(otherModel.instructions, instructions)
+  assert.deepEqual(otherModel.input, input)
+
+  const prev = process.env.DSH_CODEX_SDK_PREFIX
+  process.env.DSH_CODEX_SDK_PREFIX = '0'
+  try {
+    const disabled = codexRequestBody(astraOptions, { instructions, input }, false)
+    assert.equal(disabled.instructions, instructions)
+    assert.deepEqual(disabled.input, input)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_CODEX_SDK_PREFIX
+    else process.env.DSH_CODEX_SDK_PREFIX = prev
+  }
+})
+
 for (const provider of ['codex', 'grok'] as const) {
   test(`${provider}: stream dispatches all three tool shapes and preserves non-tool fields`, async (t) => {
     const session = {

@@ -1,8 +1,14 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { proxiedFetch } from '../http.js'
 import type { FetchFn } from './common.js'
 
 /** Stable `major.minor.patch` only: prerelease and platform tags are not client versions. */
 const STABLE_VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/
+/** Default timeout for public npm registry lookups (tolerates slow proxy handshakes). */
+export const DEFAULT_NPM_VERSION_TIMEOUT_MS = 15_000
+/** Retry cooldown after a failed npm lookup so transient startup blips recover quickly. */
+const FAILED_LOOKUP_COOLDOWN_MS = 60_000
 
 /**
  * Compare two stable `major.minor.patch` versions numerically.
@@ -38,6 +44,42 @@ export interface NpmCliVersionOptions {
   fetchFn?: FetchFn
   now?: () => number
   timeoutMs?: number
+  /** Optional on-disk cache path persisting the highest resolved stable version across restarts. */
+  cacheFile?: string
+}
+
+function readPersistedVersion(cacheFile: string | undefined, label: string): string | undefined {
+  if (cacheFile === undefined || !existsSync(cacheFile)) return undefined
+  try {
+    const raw = JSON.parse(readFileSync(cacheFile, 'utf8')) as { versions?: Record<string, unknown> } | null
+    const candidate = raw?.versions?.[label]
+    return typeof candidate === 'string' && STABLE_VERSION.test(candidate) ? candidate : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function writePersistedVersion(cacheFile: string | undefined, label: string, version: string): void {
+  if (cacheFile === undefined) return
+  try {
+    let existing: Record<string, string> = {}
+    if (existsSync(cacheFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(cacheFile, 'utf8')) as { versions?: Record<string, unknown> } | null
+        if (parsed?.versions && typeof parsed.versions === 'object') {
+          for (const [k, v] of Object.entries(parsed.versions)) {
+            if (typeof v === 'string' && STABLE_VERSION.test(v)) existing[k] = v
+          }
+        }
+      } catch { /* overwrite malformed cache */ }
+    }
+    if (existing[label] !== undefined && compareVersions(existing[label]!, version) >= 0) return
+    existing[label] = version
+    mkdirSync(dirname(cacheFile), { recursive: true })
+    const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`
+    writeFileSync(tmp, JSON.stringify({ version: 1, versions: existing }, null, 2) + '\n', 'utf8')
+    renameSync(tmp, cacheFile)
+  } catch { /* best-effort cache persistence */ }
 }
 
 /**
@@ -59,7 +101,7 @@ export class NpmCliVersionCache {
   constructor(private readonly options: NpmCliVersionOptions) {
     this.fetchFn = options.fetchFn ?? proxiedFetch
     this.now = options.now ?? Date.now
-    this.timeoutMs = options.timeoutMs ?? 5000
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_NPM_VERSION_TIMEOUT_MS
   }
 
   /** A manual catalog refresh also checks for a newly released CLI. */
@@ -81,8 +123,17 @@ export class NpmCliVersionCache {
     return this.settled ? this.presented : undefined
   }
 
+  private initialFloor(): CliVersion {
+    const base = this.options.floor()
+    const persisted = readPersistedVersion(this.options.cacheFile, this.options.label)
+    if (persisted !== undefined && compareVersions(persisted, base.version) > 0) {
+      return { version: persisted, source: 'npm' }
+    }
+    return base
+  }
+
   private async refresh(): Promise<string> {
-    const current = (this.presented ??= this.options.floor()).version
+    const current = (this.presented ??= this.initialFloor()).version
     const { url, label } = this.options
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -110,11 +161,13 @@ export class NpmCliVersionCache {
         }, this.timeoutMs)
       })
       // Also bounded when an injected transport ignores cancellation.
-      this.presented = { version: await Promise.race([lookup(), timeout]), source: 'npm' }
+      const resolved = await Promise.race([lookup(), timeout])
+      this.presented = { version: resolved, source: 'npm' }
+      writePersistedVersion(this.options.cacheFile, label, resolved)
       this.expiresAt = this.now() + 6 * 60 * 60_000
     } catch {
-      // Retain last-known good; on first use this is the floor.
-      this.expiresAt = this.now() + 5 * 60_000
+      // Retain last-known good (including disk-persisted high-water mark); on first use this is the floor.
+      this.expiresAt = this.now() + FAILED_LOOKUP_COOLDOWN_MS
     } finally {
       clearTimeout(timer)
       this.settled = true

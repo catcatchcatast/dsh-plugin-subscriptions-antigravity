@@ -309,6 +309,7 @@ function parseGenChatSubmessage(buf) {
     let cwmEstTokens;
     let declaredToolCount = 0;
     let hasBridgeTool = false;
+    let hasLazyMcpTool = false;
     let ttftSeconds = 0;
     let streamSeconds = 0;
     const stats = {
@@ -340,6 +341,8 @@ function parseGenChatSubmessage(buf) {
                 declaredToolCount++;
                 if (name.startsWith(AGENT_TOOL_PREFIX))
                     hasBridgeTool = true;
+                else if (name === 'call_mcp_tool')
+                    hasLazyMcpTool = true;
             }
         }
         else if (field === 9) {
@@ -373,7 +376,7 @@ function parseGenChatSubmessage(buf) {
         textOutTokens: stats.textOutTokens,
         ...(modelEnum !== undefined ? { modelEnum } : {}),
         ...(cwmEstTokens !== undefined ? { cwmEstTokens } : {}),
-        ...(declaredToolCount > 0 ? { declaredToolCount, hasBridgeTool } : {}),
+        ...(declaredToolCount > 0 ? { declaredToolCount, hasBridgeTool, ...(hasLazyMcpTool ? { hasLazyMcpTool } : {}) } : {}),
         ttftSeconds,
         streamSeconds,
         wallSeconds: ttftSeconds + streamSeconds,
@@ -657,11 +660,14 @@ export function peekMaxStepIdx(dbPath) {
         return -1;
     }
 }
-/** Whether any unstripped `gen_metadata` step declared tools yet omitted all `mcp_dsh_*` bridge tools. */
+/** Whether any unstripped `gen_metadata` step declared tools yet omitted all `mcp_dsh_*` bridge tools (and lacks `call_mcp_tool` lazy dispatch). */
 export function hasMissingBridgeToolDeclaration(steps) {
     return steps.some((step) => {
         const rec = step;
-        return typeof rec.declaredToolCount === 'number' && rec.declaredToolCount > 0 && rec.hasBridgeTool === false;
+        return typeof rec.declaredToolCount === 'number'
+            && rec.declaredToolCount > 0
+            && rec.hasBridgeTool === false
+            && rec.hasLazyMcpTool !== true;
     });
 }
 const UNKNOWN_BRIDGE_TOOL = /unknown tool:\s*"mcp_dsh_/i;

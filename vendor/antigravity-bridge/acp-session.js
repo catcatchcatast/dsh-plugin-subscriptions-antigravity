@@ -145,9 +145,12 @@ export function mountBridge(conv, port) {
     const systemAppend = isNativeFamily(mode)
         ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd, mode === 'hybrid')
         : '';
+    const eagerMcp = mcpServers.some(server => server.name === MCP_SERVER_NAME)
+        ? { eagerMcpServers: [MCP_SERVER_NAME] }
+        : {};
     const antigravity = mode === 'bridge'
-        ? { enabledTools: [], ...(mcpServers.some(server => server.name === MCP_SERVER_NAME) ? { eagerMcpServers: [MCP_SERVER_NAME] } : {}) }
-        : { systemPrompt: { append: systemAppend } };
+        ? { enabledTools: [], ...eagerMcp }
+        : { systemPrompt: { append: systemAppend }, ...eagerMcp };
     return { mcpServers, sessionMeta: { antigravity }, listener };
 }
 /**

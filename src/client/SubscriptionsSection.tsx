@@ -22,7 +22,14 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import type { CSSProperties } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import { en } from './locales.js'
-import { resetActionBlock } from './reset-action.js'
+import {
+  resetActionBlock,
+  resetActionTarget,
+  resetConfirmationPercents,
+  resetConfirmationWarningKey,
+  resetConsumeMessageKey,
+} from './reset-action.js'
+import type { ResetConfirmationDetails } from './reset-action.js'
 import { AntigravityUsage, antigravityStatusText, useAntigravityStatus } from './AntigravityUsage.js'
 import { AntigravityModelManager } from './AntigravityModelManager.js'
 import { ProviderAccountManager } from './ProviderAccountManager.js'
@@ -527,7 +534,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [usages, setUsages] = useState<Record<string, ProviderUsage>>({})
   const [usageErrors, setUsageErrors] = useState<Record<string, string>>({})
   const [usageLoading, setUsageLoading] = useState<Record<string, boolean>>({})
-  const [resetConfirmation, setResetConfirmation] = useState<{ account: string; ticket: string; expiresAt: number; creditExpiresAt?: number; weeklyUsedPercent: number }>()
+  const [resetConfirmation, setResetConfirmation] = useState<ResetConfirmationDetails & { account: string; ticket: string; expiresAt: number; creditExpiresAt?: number }>()
   const [resetBusy, setResetBusy] = useState(false)
   const [resetAcknowledged, setResetAcknowledged] = useState(false)
   const [resetMessage, setResetMessage] = useState('')
@@ -602,7 +609,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     for (const { id } of PROVIDERS) {
       if (id === 'antigravity') continue
       const status = response.providers[id]
-      if (status.accounts.length > 0 || !status.busy) {
+      if (!status || status.accounts.length > 0 || !status.busy) {
         stopPolling(id)
         // The attempt settled (success, timeout, or cancel): drop the code card.
         setDeviceCodes((prev) => {
@@ -708,8 +715,8 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     setResetBusy(true)
     setResetConfirmation(undefined)
     try {
-      await callSubscriptionsAuth(rpc, 'consumeReset', { account, ticket })
-      setResetMessage(t('resetUseSuccess'))
+      const result = await callSubscriptionsAuth<{ ok?: boolean; outcome?: 'reset' | 'nothing_to_reset' }>(rpc, 'consumeReset', { account, ticket })
+      setResetMessage(t(resetConsumeMessageKey(result)))
     } catch (error) { setResetMessage(messageOf(error)) }
     finally {
       await loadUsage('codex', account, true)
@@ -1017,11 +1024,12 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
               const shownWindows = usage?.windows ?? []
               const usageError = usageErrors[usageKey]
               const display = account.account ?? account.key
+              const now = Date.now()
               const sortedCredits = [...(usage?.resetCredits ?? [])].sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))
               const balance = id === 'codex' ? creditBalanceText(usage?.credits, t) : undefined
               const resetCount = sortedCredits.length === 1 ? t('resetCreditAvailable') : t('resetCreditsAvailable', { count: sortedCredits.length })
-              const nextReset = sortedCredits.find(c => c.expiresAt === undefined || c.expiresAt > Date.now())
-              const resetBlock = usage ? resetActionBlock(usage) : 'resetUseRefresh'
+              const nextReset = resetActionTarget(sortedCredits, now)
+              const resetBlock = usage ? resetActionBlock(usage, now) : 'resetUseRefresh'
               const resetDisabled = resetBusy || resetBlock !== undefined
               const showUsage = usage !== undefined || usageError !== undefined || usageLoading[usageKey] === true
               return (
@@ -1108,7 +1116,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                               </summary>
                               <div className="subscriptions-reset-list">
                                 {sortedCredits.map((credit, index) => (
-                                  <div key={credit.id ?? index} className="subscriptions-reset-row">
+                                  <div key={credit.id?.trim() ? credit.id : index} className="subscriptions-reset-row">
                                     <span>{credit.expiresAt === undefined ? t('resetCreditExpiryUnknown') : t('resetCreditExpires', { date: new Date(credit.expiresAt).toLocaleString() })}</span>
                                     {credit === nextReset && (
                                       <button type="button" aria-disabled={resetDisabled}
@@ -1210,13 +1218,15 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
         {resetConfirmation && <>
           <h3 id="subscriptions-reset-title" style={{ ...styles.modalTitle, margin: 0 }}>{t('resetUseConfirmTitle')}</h3>
           <p style={{ ...styles.statusLine, overflowWrap: 'anywhere' }}>{statuses.codex?.accounts.find(a => a.key === resetConfirmation.account)?.account ?? resetConfirmation.account}</p>
-          <div style={{ ...styles.usageMeta, gap: 12 }}>
-            <span>{t('usageWeekly')}</span><strong>{Math.round(resetConfirmation.weeklyUsedPercent)}%</strong>
-          </div>
+          {resetConfirmationPercents(resetConfirmation).map(row => (
+            <div key={row.labelKey} style={{ ...styles.usageMeta, gap: 12 }}>
+              <span>{t(row.labelKey)}</span><strong>{Math.round(row.usedPercent)}%</strong>
+            </div>
+          ))}
           <div style={styles.usageMeta}>
             <span>{resetConfirmation.creditExpiresAt === undefined ? t('resetCreditExpiryUnknown') : t('resetCreditExpires', { date: new Date(resetConfirmation.creditExpiresAt).toLocaleString() })}</span>
           </div>
-          <p style={{ ...styles.statusLine, margin: '4px 0' }}>{t('resetUseWarning')}</p>
+          <p style={{ ...styles.statusLine, margin: '4px 0' }}>{t(resetConfirmationWarningKey(resetConfirmation))}</p>
           <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12 }}>
             <input type="checkbox" checked={resetAcknowledged} onChange={e => setResetAcknowledged(e.target.checked)} />
             {t('resetUseAcknowledge')}

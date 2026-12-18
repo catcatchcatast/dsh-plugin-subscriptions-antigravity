@@ -97,12 +97,63 @@ export function stripAgentToolPrefix(rawName, canonicalToolNames) {
     const scoped = /^dsh_([0-9a-f]{8})_(.+)$/i.exec(name);
     return scoped?.[2] ?? name;
 }
+/** Built-in `agy 1.6+` dispatcher for lazy-loaded MCP tools. */
+const LAZY_MCP_DISPATCHER = 'call_mcp_tool';
+/**
+ * Extract `{ serverName, serverScope, toolName }` when `carrier` is an `agy`
+ * built-in `call_mcp_tool` invocation targeting a lazy MCP tool.
+ */
+function extractLazyMcpCall(carrier) {
+    const meta = carrier?._meta;
+    const rawName = nonEmpty(carrier?.name) ?? nonEmpty(meta?.name);
+    const rawTitle = nonEmpty(carrier?.title);
+    const isDispatcher = rawName === LAZY_MCP_DISPATCHER
+        || (rawName === undefined && rawTitle !== undefined && /^call_mcp_tool\b/i.test(rawTitle));
+    if (!isDispatcher)
+        return undefined;
+    const input = carrier?.rawInput;
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        return { isDispatcher: true };
+    }
+    const rawServer = nonEmpty(input.ServerName)
+        ?? nonEmpty(input.serverName)
+        ?? nonEmpty(input.server_name)
+        ?? nonEmpty(input.server);
+    const parsedServer = parseBridgeServerName(rawServer);
+    const serverName = parsedServer?.serverName ?? rawServer;
+    const rawTool = nonEmpty(input.ToolName)
+        ?? nonEmpty(input.toolName)
+        ?? nonEmpty(input.tool_name)
+        ?? nonEmpty(input.tool);
+    const parsedTool = parseAgentMcpName(rawTool);
+    const toolName = parsedTool?.toolName ?? rawTool;
+    const conflict = parsedTool !== undefined && serverName !== undefined && serverName !== parsedTool.serverName;
+    return {
+        isDispatcher: true,
+        ...(serverName !== undefined ? { serverName } : {}),
+        ...(parsedServer?.serverScope !== undefined ? { serverScope: parsedServer.serverScope } : {}),
+        ...(toolName !== undefined ? { toolName } : {}),
+        ...(conflict ? { conflict: true } : {}),
+    };
+}
 /**
  * Extract structured MCP tool identity from explicit metadata fields or the
  * agent's protocol tool `name` (`mcp_dsh_<tool>`), flagging contradictions
- * between the two. `title` and `rawInput` are deliberately never consulted.
+ * between the two. `title` and `rawInput` are deliberately never consulted
+ * except for the explicit `call_mcp_tool` lazy-MCP dispatcher.
  */
 function extractMcpIdentity(carrier) {
+    const lazy = extractLazyMcpCall(carrier);
+    if (lazy !== undefined) {
+        return {
+            isLazyDispatcher: true,
+            name: LAZY_MCP_DISPATCHER,
+            ...(lazy.serverName !== undefined ? { serverName: lazy.serverName } : {}),
+            ...(lazy.serverScope !== undefined ? { serverScope: lazy.serverScope } : {}),
+            ...(lazy.toolName !== undefined ? { toolName: lazy.toolName } : {}),
+            ...(lazy.conflict ? { conflict: true } : {}),
+        };
+    }
     const meta = carrier?._meta;
     const nestedMcp = meta !== undefined && typeof meta.mcp === 'object' && meta.mcp !== null
         ? meta.mcp
@@ -482,8 +533,9 @@ export function answerPermission(state, request, port) {
         return reject('missing toolCallId');
     const reported = state.reportedToolCalls.get(toolCallId);
     const claimed = extractMcpIdentity(request.toolCall);
+    const isLazyMcp = claimed.isLazyDispatcher === true || reported?.name === LAZY_MCP_DISPATCHER;
     const engineMode = state.engineMode ?? 'bridge';
-    if (isNativeFamily(engineMode)) {
+    if (isNativeFamily(engineMode) && !isLazyMcp) {
         const isProbe = reported === undefined
             && claimed.serverName === undefined
             && claimed.toolName === undefined
@@ -498,6 +550,26 @@ export function answerPermission(state, request, port) {
         if (!isProbe && !isMcp) {
             return answerNativeBuiltinPermission(state, request, reported, pick, reject, port.onNativeBuiltinRejected);
         }
+    }
+    if (isLazyMcp) {
+        if (reported?.conflict === true)
+            return reject(`reported identity of tool call ${toolCallId} conflicts across agent updates`);
+        if (claimed.conflict === true)
+            return reject(`permission request for tool call ${toolCallId} carries conflicting MCP metadata`);
+        if (claimed.serverName !== undefined && reported?.serverName !== undefined && claimed.serverName !== reported.serverName)
+            return reject('MCP server name conflict');
+        if (claimed.serverScope !== undefined && reported?.serverScope !== undefined && claimed.serverScope !== reported.serverScope)
+            return reject('MCP server scope conflict');
+        if (claimed.toolName !== undefined && reported?.toolName !== undefined && claimed.toolName !== reported.toolName)
+            return reject('tool name conflict');
+        const resolvedServer = claimed.serverName ?? reported?.serverName;
+        const resolvedTool = claimed.toolName ?? reported?.toolName;
+        if (resolvedServer !== MCP_SERVER_NAME)
+            return reject(`unknown MCP server ${resolvedServer ?? '(none)'}`);
+        const allowedTools = new Set([...state.advertisedToolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME, READ_TOOL_RESULT_NAME]);
+        if (resolvedTool === undefined || !allowedTools.has(resolvedTool))
+            return reject(`tool is not offered to this session: ${resolvedTool ?? '(none)'}`);
+        return pick('allow_once') ?? { outcome: 'cancelled' };
     }
     if (reported === undefined) {
         if (claimed.conflict === true || claimed.serverName !== undefined || claimed.toolName !== undefined) {

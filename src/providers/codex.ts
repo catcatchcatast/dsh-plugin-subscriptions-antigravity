@@ -349,15 +349,18 @@ export async function fetchCodexResetCredits(
     if (credit.status !== 'available' || credit.reset_type !== 'codex_rate_limits') return []
     const grantedAt = parseResetDate(credit.granted_at)
     const expiresAt = parseResetDate(credit.expires_at)
-    return [{ ...(typeof credit.id === 'string' ? { id: credit.id } : {}), ...(grantedAt === undefined ? {} : { grantedAt }), ...(expiresAt === undefined ? {} : { expiresAt }) }]
+    return [{ ...(typeof credit.id === 'string' && credit.id.trim().length > 0 ? { id: credit.id } : {}), ...(grantedAt === undefined ? {} : { grantedAt }), ...(expiresAt === undefined ? {} : { expiresAt }) }]
   })
 }
+
+/** Definite outcome returned by the Codex reset-credit consume endpoint. */
+export type CodexResetConsumeOutcome = 'reset' | 'nothing_to_reset'
 
 /** Spend one banked reset. The caller must already have confirmed the credit is still available. */
 export async function consumeCodexResetCredit(
   session: CodexSession, creditId: string, requestId: string,
   fetchFn: FetchFn = proxiedFetch, signal?: AbortSignal,
-): Promise<void> {
+): Promise<CodexResetConsumeOutcome> {
   const response = await fetchFn(CODEX_RESET_CREDITS_URL + '/consume', {
     method: 'POST',
     headers: {
@@ -372,7 +375,9 @@ export async function consumeCodexResetCredit(
   })
   if (!response.ok) throw await oauthEndpointError(response, 'codex consume reset')
   const payload = await response.json() as { code?: unknown }
-  if (payload?.code !== 'reset') throw new Error('Reset was not confirmed. Verify the account in Codex before retrying.')
+  if (payload?.code === 'reset') return 'reset'
+  if (payload?.code === 'nothing_to_reset') return 'nothing_to_reset'
+  throw new Error('Reset was not confirmed. Verify the account in Codex before retrying.')
 }
 
 /** One `rate_limit.*_window` object of the wham/usage payload (subset). */
@@ -526,12 +531,12 @@ export const CODEX_MODELS_URL = 'https://chatgpt.com/backend-api/codex/models'
  * omitted GPT-6 Astra at 0.147.0 and listed it at stable CLI 0.153.4. This is
  * not an entitlement guarantee; the server remains authoritative.
  */
-export const CODEX_CLIENT_VERSION = '0.153.4'
+export const CODEX_CLIENT_VERSION = '0.179.0'
 
 /** Validate an explicit catalog compatibility version before using it on the wire. */
 export function codexClientVersion(value = CODEX_CLIENT_VERSION): string {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/.test(value)) {
-    throw new Error('codexClientVersion must be a version such as 0.153.4')
+    throw new Error('codexClientVersion must be a version such as 0.179.0')
   }
   return value
 }
@@ -809,6 +814,21 @@ export function codexRequestBody(
   resolved: ResponsesRequestInput,
   fast: boolean,
 ): Record<string, unknown> {
+  // Keep policy in instructions. Only relocate the complete generated DSH SDK fence.
+  const text = resolved.instructions
+  if (options.model === 'gpt-6.3-astra' && typeof text === 'string' && process.env.DSH_CODEX_SDK_PREFIX !== '0') {
+    const start = 'Program-only SDK bindings:\n\n```ts\ntype JsonValue = '
+    const end = 'declare const tools: {\n  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;\n}\n```'
+    const i = text.indexOf(start)
+    const j = text.indexOf(end, i)
+    if (i > 0 && j > i && text.lastIndexOf(start) === i && text.lastIndexOf(end) === j) {
+      const sdk = text.slice(i, j + end.length)
+      if (sdk.includes('interface ToolArgsMap {') && sdk.includes('interface ToolOutputMap {') && !sdk.slice(start.length, -end.length).includes('\n```')) {
+        const prefix: Record<string, unknown> = { role: 'developer', content: [{ type: 'input_text', text: sdk }] }
+        resolved = { ...resolved, instructions: text.slice(0, i) + text.slice(j + end.length), input: [prefix, ...resolved.input] }
+      }
+    }
+  }
   return {
     model: options.model,
     instructions: resolved.instructions ?? DEFAULT_CODEX_INSTRUCTIONS,

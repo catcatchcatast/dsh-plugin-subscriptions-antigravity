@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { CodexClientVersionCache, CODEX_VERSION_URL } from '../src/providers/codex-client-version.js'
 import { CODEX_CLIENT_VERSION } from '../src/providers/codex.js'
+import { DEFAULT_NPM_VERSION_TIMEOUT_MS } from '../src/providers/npm-cli-version.js'
 
 test('Codex version lookup deduplicates, caches and refreshes public metadata without credentials', async () => {
   let now = 1000
@@ -11,10 +15,10 @@ test('Codex version lookup deduplicates, caches and refreshes public metadata wi
     assert.deepEqual(init?.headers, { accept: 'application/json' })
     assert.equal(init?.redirect, 'error')
     calls++
-    return Response.json({ version: '0.155.0' })
+    return Response.json({ version: '0.185.0' })
   }, () => now)
-  assert.deepEqual(await Promise.all([cache.resolve(), cache.resolve()]), ['0.155.0', '0.155.0'])
-  assert.deepEqual(cache.current(), { version: '0.155.0', source: 'npm' })
+  assert.deepEqual(await Promise.all([cache.resolve(), cache.resolve()]), ['0.185.0', '0.185.0'])
+  assert.deepEqual(cache.current(), { version: '0.185.0', source: 'npm' })
   await cache.resolve()
   assert.equal(calls, 1)
   now += 6 * 60 * 60_000
@@ -42,15 +46,32 @@ test('Codex version lookup preserves last good version after failure and retries
   const cache = new CodexClientVersionCache(async () => {
     calls++
     if (calls === 2) return new Response('', { status: 503 })
-    return Response.json({ version: calls === 1 ? '0.155.0' : '0.156.0' })
+    return Response.json({ version: calls === 1 ? '0.185.0' : '0.186.0' })
   }, () => now)
-  assert.equal(await cache.resolve(), '0.155.0')
+  assert.equal(await cache.resolve(), '0.185.0')
   now += 6 * 60 * 60_000
-  assert.equal(await cache.resolve(), '0.155.0')
-  assert.equal(await cache.resolve(), '0.155.0')
+  assert.equal(await cache.resolve(), '0.185.0')
+  assert.equal(await cache.resolve(), '0.185.0')
   assert.equal(calls, 2)
-  now += 5 * 60_000
-  assert.equal(await cache.resolve(), '0.156.0')
+  now += 60_000
+  assert.equal(await cache.resolve(), '0.186.0')
+})
+
+test('Codex version lookup persists highest stable version on disk and uses 15s default timeout', async () => {
+  assert.equal(DEFAULT_NPM_VERSION_TIMEOUT_MS, 15_000)
+  const dir = mkdtempSync(join(tmpdir(), 'codex-ver-persist-'))
+  const cacheFile = join(dir, 'cli-versions.json')
+  try {
+    const first = new CodexClientVersionCache(async () => Response.json({ version: '0.192.0' }), Date.now, 500, cacheFile)
+    assert.equal(await first.resolve(), '0.192.0')
+
+    // Simulated restart during an npm outage: retains persisted 0.192.0 instead of falling back to older floor
+    const restarted = new CodexClientVersionCache(async () => new Response('', { status: 503 }), Date.now, 500, cacheFile)
+    assert.equal(await restarted.resolve(), '0.192.0')
+    assert.deepEqual(restarted.current(), { version: '0.192.0', source: 'npm' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('Codex version lookup bounds stalled transports and does not accept late results', async () => {

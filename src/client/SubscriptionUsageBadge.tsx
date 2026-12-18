@@ -29,7 +29,7 @@
 import { QuotaDetailNote, QuotaDetailRow, QuotaDetailTable } from './QuotaDetailTable.js'
 import type { AntigravityQuota } from '../antigravity-bridge.js'
 import { antigravityCompactQuota } from './AntigravityQuotaSummary.js'
-import { AntigravityUsage, antigravityStatusText, useBridgeQuotaPrefetch, BRIDGE_QUOTA_INTERVAL } from './AntigravityUsage.js'
+import { AntigravityUsage, antigravityStatusText, useBridgeQuotaPrefetch, BRIDGE_QUOTA_INTERVAL, readBridgeModelQuotaCache, writeBridgeModelQuotaCache } from './AntigravityUsage.js'
 import { creditBalanceText, formatCreditBalance, quotaText, quotaUnavailableText, usageFreshnessText, useQuotaClock } from './quota-display.js'
 import { readUsageCache, subscribeUsage, failUsage, publishUsage } from './usage-cache.js'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -352,7 +352,7 @@ function SessionSubscriptionUsageBadge({ rpc: connectionRpc, sessionId, currentM
   const namesRevision = useRef(0)
   const recentNames = useRef(new Map<SubscriptionProvider, { revision: number; name: string }>())
 
-  const statusRef = useRef<{ providers: Record<SubscriptionProvider, ProviderStatus> }>()
+  const statusRef = useRef<{ providers: Record<SubscriptionProvider, ProviderStatus> } | undefined>(undefined)
   const refresh = useCallback(async (cacheOnly = false): Promise<void> => {
     if (!rpc || activeRpc.current !== rpc) return
     if (requestState.inflight) { if (cacheOnly) requestState.cacheSync = true; return }
@@ -538,10 +538,10 @@ function SessionSubscriptionUsageBadge({ rpc: connectionRpc, sessionId, currentM
         const account = value.account
         try {
           // Account identity follows dispatches every tick; quota snapshots stay
-          // bounded to five minutes even when server-side pooling is disabled.
+          // bounded to fifteen minutes even when server-side pooling is disabled.
           const key = `${target.provider}:${account.key}`
           const cached = sessionQuotaCache.current.get(key)
-          const usage = cached && Date.now() - cached.at < 5 * 60_000 ? cached.usage
+          const usage = cached && Date.now() - cached.at < USAGE_POLL_INTERVAL_MS ? cached.usage
             : await callSubscriptionsAuth<ProviderUsage>(rpc, 'usage', {
               provider: target.provider, account: account.key,
             })
@@ -563,16 +563,25 @@ function SessionSubscriptionUsageBadge({ rpc: connectionRpc, sessionId, currentM
 
   const bridgeModel = badgeSelection?.provider === 'antigravity' ? badgeSelection.model : undefined
   useEffect(() => {
-    setBridgeRead(undefined)
+    const cachedModelQuota = readBridgeModelQuotaCache(rpc, bridgeModel)
+    setBridgeRead(rpc && bridgeModel !== undefined && cachedModelQuota !== undefined
+      ? { rpc, model: bridgeModel, quota: cachedModelQuota, failed: false }
+      : undefined)
     if (!rpc || bridgeModel === undefined || displayMode === 'hidden') return
     const lifetime = new AbortController()
     let timer: ReturnType<typeof setTimeout>
-    let lastGood: AntigravityQuota | undefined
+    let lastGood: AntigravityQuota | undefined = cachedModelQuota
     const load = async () => {
       let failed = true
       try {
         const quota = await callSubscriptionsAuth<AntigravityQuota>(rpc, 'antigravityQuota', { model: bridgeModel }, lifetime.signal)
-        if (quota.model === bridgeModel && quota.status === 'ok') { lastGood = quota; failed = false }
+        if (quota.model === bridgeModel && quota.status === 'ok') {
+          lastGood = quota
+          failed = false
+          writeBridgeModelQuotaCache(rpc, bridgeModel, quota)
+        } else if (quota.model === bridgeModel && quota.groups.length > 0 && lastGood === undefined) {
+          lastGood = quota
+        }
       } catch { /* Keep only this model's last successful snapshot. */ }
       if (lifetime.signal.aborted) return
       setBridgeRead({ rpc, model: bridgeModel, ...(lastGood === undefined ? {} : { quota: lastGood }), failed })

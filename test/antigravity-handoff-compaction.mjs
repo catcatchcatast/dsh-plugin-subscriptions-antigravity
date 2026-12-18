@@ -779,6 +779,7 @@ test('P2-2: QuotaReader keeps stale cached snapshot in peekFor and negative-cach
       return { code: 0, stdout: JSON.stringify({ command: { data: { groups: [{ name: 'Gemini', buckets: [] }] } } }), stderr: '' }
     },
     60_000,
+    { retryDelayMs: 0 },
   )
 
   // 1) Initial success populates cached & peekFor.
@@ -787,20 +788,20 @@ test('P2-2: QuotaReader keeps stale cached snapshot in peekFor and negative-cach
   assert.equal(calls, 1)
   assert.equal(reader.peekFor('acc1')?.status, 'ok')
 
-  // 2) Forced refresh fails -> negative-cached for 30s, WITHOUT overwriting cached/peekFor!
+  // 2) Forced refresh fails (with 1 transient retry) -> negative-cached for 30s, WITHOUT overwriting cached/peekFor!
   fail = true
   const err1 = await reader.readFor('acc1', {}, true)
   assert.equal(err1.status, 'error')
-  assert.equal(calls, 2)
+  assert.equal(calls, 3)
   assert.equal(reader.peekFor('acc1')?.status, 'ok', 'failed refresh must not overwrite last known good cached snapshot')
 
   // 3) Subsequent non-forced call hits 30s negative cache (no duplicate CLI spawn) on a fresh account too.
   const errFresh1 = await reader.readFor('acc2', {}, false)
   assert.equal(errFresh1.status, 'error')
-  assert.equal(calls, 3)
+  assert.equal(calls, 5)
   const errFresh2 = await reader.readFor('acc2', {}, false)
   assert.equal(errFresh2.status, 'error')
-  assert.equal(calls, 3, 'second call within 30s must hit negative cache instead of re-spawning agy')
+  assert.equal(calls, 5, 'second call within 30s must hit negative cache instead of re-spawning agy')
 })
 
 test('DB cleanup: removeSessionDbFiles and pruneOrphanConversationDbs protect indexed, live, WAL-active, and external homes', async (t) => {

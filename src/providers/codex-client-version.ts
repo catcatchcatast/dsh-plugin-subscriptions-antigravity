@@ -7,7 +7,7 @@ export const CODEX_VERSION_URL = 'https://registry.npmjs.org/@openai%2fcodex/lat
 
 /** Lazy, shared-per-plugin lookup of the official CLI's stable version. */
 export class CodexClientVersionCache extends NpmCliVersionCache {
-  constructor(fetchFn?: FetchFn, now?: () => number, timeoutMs?: number) {
+  constructor(fetchFn?: FetchFn, now?: () => number, timeoutMs?: number, cacheFile?: string) {
     super({
       url: CODEX_VERSION_URL,
       label: 'Codex',
@@ -15,6 +15,7 @@ export class CodexClientVersionCache extends NpmCliVersionCache {
       ...fetchFn === undefined ? {} : { fetchFn },
       ...now === undefined ? {} : { now },
       ...timeoutMs === undefined ? {} : { timeoutMs },
+      ...cacheFile === undefined ? {} : { cacheFile },
     })
   }
 }

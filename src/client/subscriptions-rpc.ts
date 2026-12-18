@@ -16,9 +16,22 @@ import type { ConnectionHandle, RpcResult } from '@deepseek-ai/dsh-api-remotes/c
 const SUBSCRIPTIONS_AUTH_CHANNEL = '/api'
 const SUBSCRIPTIONS_AUTH_PREFIX = 'subscriptions-auth.'
 
+/** Stable owner-host scope for client-side read caching without crossing remote hosts. */
+const rpcOwners = new WeakMap<ConnectionHandle['rpc'], { root: ConnectionHandle['rpc']; host: string }>()
+
+function hostScopeOf(sessionId: string): string {
+  if (!sessionId.startsWith('rh1.')) return 'local'
+  const secondDot = sessionId.indexOf('.', 4)
+  return secondDot > 4 ? sessionId.slice(0, secondDot) : sessionId
+}
+
+export function resolveRpcOwnerScope(rpc: ConnectionHandle['rpc']): { root: ConnectionHandle['rpc']; host: string } {
+  return rpcOwners.get(rpc) ?? { root: rpc, host: 'local' }
+}
+
 /** Reuse the existing sessionAccount owner-host relay for badge-only reads. */
 export function createSessionSubscriptionsRpc(rpc: ConnectionHandle['rpc'], sessionId: string, lifetime?: AbortSignal): ConnectionHandle['rpc'] {
-  return {
+  const scoped: ConnectionHandle['rpc'] = {
     call: (channel, endpoint, payload, signal) => {
       const read = endpoint.slice(SUBSCRIPTIONS_AUTH_PREFIX.length)
       if (channel !== SUBSCRIPTIONS_AUTH_CHANNEL || !endpoint.startsWith(SUBSCRIPTIONS_AUTH_PREFIX)
@@ -33,6 +46,8 @@ export function createSessionSubscriptionsRpc(rpc: ConnectionHandle['rpc'], sess
       }, bounded).then(result => { bounded.throwIfAborted(); return result })
     },
   }
+  rpcOwners.set(scoped, { root: rpc, host: hostScopeOf(sessionId) })
+  return scoped
 }
 
 /** Business error returned by a `subscriptions-auth` endpoint (error branch message). */

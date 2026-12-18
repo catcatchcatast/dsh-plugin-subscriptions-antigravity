@@ -947,6 +947,62 @@ test('stream: a transient SERVER overload on a single-member pool does not park 
   assert.ok(chunks.some(c => c.type === 'text-delta' && c.text === 'main-session-ok'))
 })
 
+test('stream: a transient RATE_LIMIT on a single-member pool preserves retry hint without locking out the sole account', async () => {
+  let attempt = 0
+  const codex = new FakeAdapter(() => {
+    attempt += 1
+    if (attempt === 1) {
+      return serveFail(new LlmError('Too many requests', 'RATE_LIMIT', { providerRetryAfterMs: 12_000 }))
+    }
+    return serveOk('recovered-immediately')
+  })
+  const single = new Map<string, PoolDefinition>([
+    [poolKey('codex', 'm'), { members: [{ provider: 'codex', account: 'only', model: 'm' }] }],
+  ])
+  const { pool, health } = makePool({ codex }, { families: single })
+
+  await assert.rejects(
+    collect(pool.stream({ ...OPTIONS, sessionId: SessionId('s1') })),
+    (error: unknown) => error instanceof LlmError && error.code === 'RATE_LIMIT' && error.failure.providerRetryAfterMs === 12_000,
+  )
+  assert.equal(health.isMemberAvailable('codex', 'only', 'm'), true)
+
+  const chunks = await collect(pool.stream({ ...OPTIONS, sessionId: SessionId('s2') }))
+  assert.ok(chunks.some(c => c.type === 'text-delta' && c.text === 'recovered-immediately'))
+})
+
+test('pool-usage: expired resetsAt windows do not block routing and fresh usage clears stale quota cooldowns', async () => {
+  const health = new PoolHealthRegistry()
+  health.markUnavailable(accountKey('codex', 'a1'), 300_000, 'RATE_LIMIT')
+  health.markUnavailable(accountKey('codex', 'a2'), 300_000, 'AUTH')
+  let cleared: string[] = []
+  const usage = new PoolUsageTracker(
+    (_provider, account) => async () => ({
+      supported: true,
+      windows: [
+        // Expired 100% window (resetsAt in the past) + active 30% window
+        { kind: 'session', usedPercent: 100, resetsAt: Date.now() - 10_000 },
+        { kind: 'weekly', usedPercent: account === 'a1' ? 30 : 20, resetsAt: Date.now() + 86_400_000 },
+      ],
+    }),
+    15 * 60_000,
+    (provider, account) => {
+      cleared.push(`${provider}/${account}`)
+      health.clearQuotaCooldown(provider, account)
+    },
+  )
+
+  const q1 = await usage.quotaFor({ provider: 'codex', account: 'a1', model: 'm' })
+  assert.equal(q1.available, true)
+  assert.equal(q1.exhausted, undefined)
+  assert.deepEqual(cleared, ['codex/a1'])
+  assert.equal(health.isMemberAvailable('codex', 'a1', 'm'), true, 'fresh remaining quota clears RATE_LIMIT cooldown')
+
+  // AUTH cooldown is never cleared by quota refresh
+  await usage.quotaFor({ provider: 'codex', account: 'a2', model: 'm' })
+  assert.equal(health.isMemberAvailable('codex', 'a2', 'm'), false, 'AUTH cooldown remains intact')
+})
+
 test('stream: an in-flight success on a multi-member pool clears a concurrent transient SERVER cooldown on that member', async () => {
   let releaseInFlight!: () => void
   const inFlightReady = new Promise<void>(resolve => { releaseInFlight = resolve })
@@ -1139,4 +1195,38 @@ test('resolveModel: a pool id equal to the catalog wire id cannot recurse', asyn
   const resolved = await pool.resolveModel('codex', 'm')
   assert.equal(resolved.context?.contextWindow, 100_000)
   assert.equal(codex.directResolves, 0, 'member resolution went through resolveOwnModel')
+})
+
+test('#258: long account-wide quota park is capped at 1h and reconciled against fresh usage in select()', async () => {
+  const FORTY_ONE_HOURS = 41 * 60 * 60_000
+  let a1Calls = 0
+  const codex = new FakeAdapter((_options, account) => {
+    if (account === 'a1') {
+      a1Calls += 1
+      if (a1Calls === 1) {
+        return serveFail(new LlmError('weekly limit', 'RATE_LIMIT', { providerRetryAfterMs: FORTY_ONE_HOURS }))
+      }
+      return serveOk('a1-recovered')
+    }
+    return serveOk('a2-ok')
+  })
+  const { pool, health } = makePool({ codex }, {
+    strategy: 'quota_aware',
+    usage: (_provider, account) => async () => ({
+      supported: true,
+      windows: [{ kind: 'weekly', usedPercent: account === 'a1' ? 20 : 80, resetsAt: Date.now() + 86_400_000 }],
+    }),
+  })
+  // First call: a1 hits 41h RATE_LIMIT, parks for <= 1h (while preserving 41h retryUntil) and fails over to a2.
+  const first = await collect(pool.stream({ ...OPTIONS, sessionId: SessionId('s-258-1') }))
+  assert.ok(first.some(c => c.type === 'text-delta' && c.text === 'a2-ok'))
+  const rec = health.coolingRecord(accountKey('codex', 'a1'))
+  assert.ok(rec !== undefined)
+  assert.ok(rec.unavailableUntil - Date.now() <= 60 * 60_000 + 1000, 'internal park capped at 1h')
+  assert.ok((rec.retryUntil ?? 0) - Date.now() > 40 * 60 * 60_000, 'genuine 41h retry hint preserved')
+
+  // Next call: select() reconciles a1's long quota park against fresh usage (20% used) and releases a1.
+  const second = await collect(pool.stream({ ...OPTIONS, sessionId: SessionId('s-258-2') }))
+  assert.ok(second.some(c => c.type === 'text-delta' && c.text === 'a1-recovered'))
+  assert.equal(health.isMemberAvailable('codex', 'a1', 'm'), true)
 })

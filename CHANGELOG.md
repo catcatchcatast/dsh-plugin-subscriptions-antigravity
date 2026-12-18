@@ -1,5 +1,28 @@
 # 变更记录
 
+## 0.9.14-local.29
+
+- **Antigravity Bridge 全面兼容 `agy 1.5.x` 与 `1.6.0+`**（`vendor/antigravity-bridge/acp-session.js` / `tool-bridge.js` / `usage-db.js`）：
+  - `hybrid` / `native` 模式挂载 `dsh` MCP 服务时同步下发 `eagerMcpServers: ['dsh']`；
+  - `tool-bridge.js` 新增 `call_mcp_tool` 懒加载分发器回退识别，严格校验 `dsh` / `dsh_<8hex>` 服务名及会话 `allowedTools` 白名单，同时 `usage-db.js` 将 `call_mcp_tool` 视为有效桥接声明，避免误判淘汰 `agy 1.6+` worker。
+- **消除未耗尽额度提前锁冷却**（`vendor/antigravity-bridge/runtime.js`、`src/providers/pool-health.ts` / `pool-usage.ts` / `pool.ts`）：
+  - Antigravity 单桥模式彻底取消本地冷却锁，直接透传上游错误并清理残余冷却状态；
+  - 合并上游 `#258` 与 `1f99b87`：账号级配额冷却上限封顶 1 小时（保留真实 `retryUntil`），选路时用最新用量对账释放过期窗口并保留单成员池瞬态保护。
+- **Antigravity 额度持久缓存、15 分钟 SWR、防弹窗与消除虚假 `ACP process stopped`**（`vendor/antigravity-bridge/quota.js` / `config.js` / `runtime.js`、`src/client/AntigravityUsage.tsx` / `SubscriptionUsageBadge.tsx`、`src/providers/pool-usage.ts`）：
+  - 修复 `sweep()` / `applyAccounts()` 回收空闲 worker 时先停进程再清状态导致常驻误报 `ACP process stopped` 的缺陷；
+  - 桥接侧落盘原子缓存 `<primaryHome>/quota-cache.json`、强制无头环境变量（阻止 Ubuntu 弹出 Google 登录页）、增加 1 次瞬态自动重试，失败时保留上次分组与 `updatedAt`；前端按宿主维度持久化至 `localStorage` 并在报错时继续展示历史额度、去重报错行，全局用量 SWR 周期统一为 15 分钟。
+- **Codex `client_version` 兜底加固与 PTC SDK 前缀优化**（`src/providers/codex.ts` / `npm-cli-version.ts` / `codex-client-version.ts`、`src/index.ts`）：
+  - 内置兜底版本从 `0.153.4` 升至 `0.179.0`，npm 查询超时放宽至 15s、失败重试冷却缩至 1m，并将已解析高水位版本持久化到 `cli-versions.json`；
+  - 吸收 `NaghtSieger` 修复：对 `gpt-6.3-astra` 自动将 DSH PTC `Program-only SDK bindings:` 代码块移至 `input[0]`（`role: 'developer'`，可通过 `DSH_CODEX_SDK_PREFIX=0` 关闭）。
+- **合并上游 `v0.11.1` 稳定补丁**：
+  - 兼容 DSH 0.3.0 RC 与 React 19（`package.json` `peerDependencies`、`tsdown.config.ts`、`useRef` 签名），合并 Codex 重置卡资格判断与账号绑定（`#253` / `5f8d919`）。
+- Compatibility & stability release `0.9.14-local.29`: support both `agy 1.5.x` and `1.6.0+` (`eagerMcpServers` + `call_mcp_tool` whitelist fallback), remove Antigravity local cooldown locks and port upstream `#258`/`1f99b87` cooldown reconciliation, fix false `ACP process stopped` on idle worker recycle, add headless 15m SWR disk+browser quota caching with fallback display and transient retry, harden Codex `client_version` fallback (`0.179.0`, 15s timeout, persisted high-water mark) + `gpt-6.3-astra` PTC SDK prefix placement, and port upstream `v0.11.1` DSH 0.3.0 RC / React 19 / Codex reset-card patches.
+
+## 0.9.14-local.28
+
+- 适配 DSH `0.3.0-rc.2` 图片读取协议：向 `readImageRequest` 同步传入 `maxImageBytes` 与 `imageTargetBytes`（`src/translate/resolved.ts`、`vendor/antigravity-bridge/index.js`、`test/image-request-limit.spec.ts`）。
+- Pass `maxImageBytes` and `imageTargetBytes` to `readImageRequest` for DSH `0.3.0-rc.2` compatibility.
+
 ## 0.9.14-local.27
 
 - Antigravity bridge（`vendor/antigravity-bridge/hook-bridge.js` / `runtime.js`）修复 `hybrid` 模式下两处文件工具缺陷（P0-2）：

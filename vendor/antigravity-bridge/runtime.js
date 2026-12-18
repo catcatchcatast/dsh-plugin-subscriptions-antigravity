@@ -149,7 +149,14 @@ export class AntigravityRuntime {
             handleHook: request => this.handleHook(request),
             handlePostInvocation: request => this.handlePostInvocation(request),
         }, { keepAliveMs: host.config.keepAliveMs, log: message => host.log.info(message) });
-        this.quota = new QuotaReader(() => resolveAgyBinary(this.host.config.command), host.runCommand, host.config.quotaTtlMs);
+        this.quota = new QuotaReader(() => resolveAgyBinary(this.host.config.command), host.runCommand, host.config.quotaTtlMs, {
+            cacheFile: join(this.primaryHome, 'quota-cache.json'),
+            onSnapshot: (accountId, snapshot) => {
+                const slot = this.slots.get(accountId);
+                if (slot !== undefined && snapshot.status === 'ok')
+                    this.applyQuotaToSlot(slot, snapshot);
+            },
+        });
         this.sweeper = setInterval(() => this.sweep(), 60_000);
         this.sweeper.unref?.();
     }
@@ -477,9 +484,13 @@ export class AntigravityRuntime {
                 void this.resetSession(conv);
                 conv.accountId = undefined;
             }
-            slot.process?.stop();
-            void slot.streamProxy?.stop();
+            const proc = slot.process;
+            const streamProxy = slot.streamProxy;
+            slot.process = undefined;
+            slot.streamProxy = undefined;
             this.slots.delete(id);
+            proc?.stop();
+            void streamProxy?.stop();
         }
         const envDefaults = this.slotEnvDefaults();
         const idleSec = this.streamIdleTimeoutSec();
@@ -514,17 +525,9 @@ export class AntigravityRuntime {
         if (snapshot.availableModels !== undefined && snapshot.availableModels.length > 0) {
             slot.availableModels = snapshot.availableModels.map(m => ({ ...m }));
         }
-        for (const group of snapshot.groups) {
-            const weekly = group.buckets.find(b => isWeeklyBucket(b) && !b.disabled);
-            if (weekly !== undefined && weekly.remainingFraction <= 0.005 && weekly.resetTime.length > 0) {
-                const key = group.kind === 'argon'
-                    ? 'argon'
-                    : (group.kind === 'claude' ? 'claude' : 'gemini');
-                this.pool.exhaustFor(slot.layout.id, key, weekly.resetTime);
-                if (key === 'claude')
-                    this.pool.exhaustFor(slot.layout.id, 'gpt-oss', weekly.resetTime);
-            }
-        }
+        // Never locally park the bridge on cached quota polls; clear any residual cooldowns
+        // so upstream remains the sole source of truth for remaining quota.
+        this.pool.clear(slot.layout.id);
         if (this.recomputeUnionCatalog())
             this.host.onModelsChanged();
     }
@@ -935,6 +938,12 @@ export class AntigravityRuntime {
         if (first?.status === 'rejected' && results.every(result => result.status === 'rejected'))
             throw first.reason;
         this.lastError = undefined;
+        // Background-warm missing or expired quota snapshots so the first UI paint is instant.
+        for (const slot of targets) {
+            if (this.quota.peekFreshFor(slot.layout.id) === undefined) {
+                void this.quotaFor(slot.layout.id, false).catch(() => undefined);
+            }
+        }
     }
     async warmupSlotViaAcp(slot) {
         try {
@@ -1014,16 +1023,6 @@ export class AntigravityRuntime {
                 return false;
             }
         }
-        const cachedQuota = this.quota.peekFor(accountId);
-        if (cachedQuota?.status === 'ok' && cachedQuota.groups.length > 0) {
-            const group = groupForModel(cachedQuota.groups, model);
-            const weekly = group?.buckets.find(b => isWeeklyBucket(b) && !b.disabled);
-            if (weekly !== undefined && weekly.remainingFraction <= 0.005) {
-                const resetMs = Date.parse(weekly.resetTime);
-                if (!Number.isFinite(resetMs) || resetMs > now)
-                    return false;
-            }
-        }
         return true;
     }
     /**
@@ -1080,8 +1079,6 @@ export class AntigravityRuntime {
                     const failure = mapError(error);
                     if (failure instanceof LlmError && failure.failure.status === 429) {
                         this.host.log.warn(`antigravity-acp: upstream 429 on ${options.model}: ${failure.message}`);
-                        if (failure.code === 'QUOTA')
-                            this.pool.exhaustFor(layout.id, cooldownKey === 'argon' && slot.subscriptionTier !== 'ULTRA' ? 'argon' : family, resetTimeFromError(failure), failure.message);
                         throw failure;
                     }
                     if (failure instanceof LlmError && failure.code === 'AUTH' && (failure.failure.status === 401 || failure.failure.status === 403))
@@ -1107,37 +1104,16 @@ export class AntigravityRuntime {
                         this.host.log.warn(`antigravity-acp: upstream failure on ${options.model}: ${error instanceof Error ? error.message : String(error)}`);
                     }
                     if (code === 'RATE_LIMIT') {
-                        // Upstream overload, not an exhausted window: cool the account for
-                        // the stated delay and fail over when someone else can serve the
-                        // model; with no other account, rethrow so the harness retry layer
-                        // asks upstream again instead of burning a whole family window.
                         const message = error instanceof Error ? error.message : String(error);
                         const retryAfterMs = retryAfterMsFromError(error);
-                        await this.failover(conv, slot, options.model, attempted, {
-                            reject: () => new LlmError(message, 'RATE_LIMIT', {
-                                cause: error,
-                                ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs },
-                            }),
-                            cool: () => {
-                                const transientKey = cooldownKey === 'argon' && slot.subscriptionTier !== 'ULTRA' ? 'argon' : family;
-                                this.pool.exhaust(layout.id, transientKey, Date.now() + (retryAfterMs ?? TRANSIENT_COOLDOWN_MS), message);
-                            },
-                            log: `antigravity-acp: account "${layout.id}" is briefly rate limited on ${options.model} (${message}); cooling down and moving to the next account`,
-                            reason: 'The account serving this conversation is briefly rate limited.',
+                        throw new LlmError(message, 'RATE_LIMIT', {
+                            cause: error,
+                            ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs },
                         });
-                        continue;
                     }
                     if (!isQuotaFailure(error))
                         throw error;
-                    const message = error instanceof Error ? error.message : String(error);
-                    await this.failover(conv, slot, options.model, attempted, {
-                        cool: () => {
-                            const parkKey = cooldownKey === 'argon' && slot.subscriptionTier !== 'ULTRA' ? 'argon' : family;
-                            this.pool.exhaustFor(layout.id, parkKey, resetTimeFromError(error), message);
-                        },
-                        log: `antigravity-acp: account "${layout.id}" cannot serve ${options.model} (${message}); moving to the next account`,
-                        reason: 'The account serving this conversation ran out of quota.',
-                    });
+                    throw error;
                 }
             }
         }
@@ -3309,17 +3285,22 @@ export class AntigravityRuntime {
                 continue;
             if (now - Math.max(this.pool.lastUsed(slot.layout.id), slot.readyAt) < ttl)
                 continue;
-            slot.process.stop();
+            const proc = slot.process;
+            const streamProxy = slot.streamProxy;
+            // Clear slot bindings BEFORE proc.stop() so synchronous onProcessExit
+            // recognizes this as an intentional idle recycle instead of an error.
             slot.process = undefined;
-            if (slot.streamProxy !== undefined) {
-                void slot.streamProxy.stop();
-                slot.streamProxy = undefined;
-            }
+            slot.streamProxy = undefined;
             slot.streamProxyKey = undefined;
             slot.resolvedProxyDigest = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
             slot.state = 'idle';
+            slot.error = undefined;
+            if (this.lastError === 'ACP process stopped')
+                this.lastError = undefined;
+            proc.stop();
+            void streamProxy?.stop();
         }
         if (now - this.lastDbPruneAt >= DB_PRUNE_INTERVAL_MS) {
             this.lastDbPruneAt = now;
