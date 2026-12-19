@@ -1,5 +1,12 @@
 # 变更记录
 
+## 0.9.14-local.33
+
+- **流中途断连（`STREAM_CLOSED`，含 Codex WebSocket `code=1012` 服务端重启）启用 DSH 宿主步骤级无感自动重试，并提前轮换长连接**（`src/providers/rate-limit.ts`、`src/providers/codex-websocket.ts`）：
+  - 在 `subscriptionRetryPolicy()` 的 `retryableCodes` 中显式纳入官方已支持的 `STREAM_CLOSED`（与 `EMPTY_RESPONSE` / `RATE_LIMIT` / `SERVER` / `TIMEOUT` / `TRANSPORT` 并列）；当上游 WebSocket（如 `code=1012 Service Restart`）或 SSE 在吐字中途断流时，DSH 宿主会自动丢弃残缺的 `assistant/attempt` 并由 `dsh-llm-retry` 退避重建新连接无缝重跑当前步，既不拼重半截文字也不再中断长任务。
+  - 将 `CODEX_WS_MAX_AGE_MS` 从 55 分钟收紧至 45 分钟，在步骤间隙提前平滑切换新 WebSocket，减少长任务在接近上游 60 分钟连接上限时撞断流的概率。
+- Enable seamless host-level retry on `STREAM_CLOSED` and proactively rotate long-lived Codex WebSockets (`rate-limit.ts`, `codex-websocket.ts`): include `STREAM_CLOSED` in `subscriptionRetryPolicy()` `retryableCodes` so DSH `dsh-llm-retry` cleanly discards partial `assistant/attempt` streams and retries on a fresh socket after upstream `code=1012` / SSE mid-stream drops without duplicating output, and tighten `CODEX_WS_MAX_AGE_MS` from 55m to 45m.
+
 ## 0.9.14-local.32
 
 - **彻底防止坏图/缺附件卡死会话（含纯内存 PNG 无损自愈）**（`src/translate/resolved.ts`、`vendor/antigravity-bridge/index.js`、`src/providers/codex-websocket.ts`）：

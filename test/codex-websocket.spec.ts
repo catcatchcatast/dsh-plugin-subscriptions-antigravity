@@ -79,12 +79,12 @@ class FakeWebSocket implements CodexWebSocketLike {
     })
   }
 
-  close(_code?: number, reason?: string): void {
+  close(code = 1000, reason?: string): void {
     if (this.closed) return
     this.closed = true
     this.closeReason = reason
     this.readyState = 3
-    this.emit('close', { code: 1000, reason: reason ?? '' })
+    this.emit('close', { code, reason: reason ?? '' })
   }
 }
 
@@ -638,6 +638,62 @@ test('Concurrent requests for the same (account, session) isolate onto an epheme
   releaseFirst()
   const chunks1 = await p1
   assert.ok(chunks1.some(c => c.type === 'text-delta' && c.text === 'primary'))
+  assert.equal(pool.size, 1)
+  adapter.dispose()
+})
+
+test('providerRetryPolicy enables host retry on STREAM_CLOSED and mid-stream 1012 drop recovers on fresh socket', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ws-1012-'))
+  process.env.DSH_HOME = dir
+  await resetProxyForTests()
+  const sessions: Record<string, CodexSession> = {
+    'acct-1': { accessToken: 'tok-1', refreshToken: 'ref-1', accountId: 'org-1', expiresAt: Date.now() + 3_600_000 },
+  }
+  const sockets: FakeWebSocket[] = []
+  let callIndex = 0
+  const pool = new CodexWebSocketPool({
+    createSocket: (url, opts) => {
+      const idx = callIndex++
+      const ws = new FakeWebSocket(url, opts.headers, (sock) => {
+        if (idx === 0) {
+          sock.pushEvent({ type: 'response.created', response: { id: 'resp_drop' } })
+          sock.pushEvent({ type: 'response.output_text.delta', item_id: 'm1', delta: 'partial' })
+          sock.close(1012, '')
+          return
+        }
+        sock.pushEvent({ type: 'response.created', response: { id: 'resp_retry_ok' } })
+        sock.pushEvent({ type: 'response.output_text.delta', item_id: 'm2', delta: 'clean-retry-ok' })
+        sock.pushEvent({ type: 'response.completed', response: { id: 'resp_retry_ok', usage: { input_tokens: 10, output_tokens: 3 } } })
+      })
+      sockets.push(ws)
+      return ws
+    },
+  })
+  const adapter = new CodexAdapter({
+    models: [{ id: 'gpt-6.3-astra' }],
+    discovery: false,
+    tokens: makeTokens(sessions),
+    streamIdleTimeoutMs: 5000,
+    transport: 'auto',
+    wsPool: pool,
+  })
+  const policy = adapter.providerRetryPolicy('codex')
+  assert.equal(policy.mode, 'normal')
+  assert.ok(policy.retryableCodes.includes('STREAM_CLOSED'), 'STREAM_CLOSED must be retried by dsh-llm-retry')
+
+  const sid = 'retry-1012-session' as NonNullable<GenerateOptions['sessionId']>
+  const req: GenerateOptions = {
+    provider: 'codex', model: 'gpt-6.3-astra', sessionId: sid,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'finish summary' }] }],
+  }
+  await assert.rejects(() => drain(adapter.streamAccount(req, 'acct-1')), (err: unknown) =>
+    err instanceof LlmError && err.code === 'STREAM_CLOSED' && /1012/.test(err.message),
+  )
+  assert.equal(pool.size, 0, 'broken 1012 socket must be evicted before host retry')
+
+  const retryChunks = await drain(adapter.streamAccount(req, 'acct-1'))
+  assert.ok(retryChunks.some(c => c.type === 'text-delta' && c.text === 'clean-retry-ok'))
+  assert.equal(sockets.length, 2, 'host retry must open a fresh WebSocket')
   assert.equal(pool.size, 1)
   adapter.dispose()
 })

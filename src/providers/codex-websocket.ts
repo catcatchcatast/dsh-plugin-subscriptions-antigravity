@@ -27,7 +27,7 @@ export type CodexTransportMode = 'http' | 'auto'
 export const CODEX_WS_URL = 'wss://chatgpt.com/backend-api/codex/responses'
 export const CODEX_WS_BETA_HEADER = 'responses_websockets=2026-02-06'
 export const CODEX_WS_IDLE_TTL_MS = 5 * 60_000
-export const CODEX_WS_MAX_AGE_MS = 55 * 60_000
+export const CODEX_WS_MAX_AGE_MS = 45 * 60_000
 export const CODEX_WS_CONNECT_TIMEOUT_MS = 15_000
 export const CODEX_WS_MAX_POOL_ENTRIES = 64
 

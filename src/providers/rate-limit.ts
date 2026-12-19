@@ -363,6 +363,22 @@ export function resolveRateLimitWait(config: RateLimitConfig | undefined, path: 
  * @param path - diagnostic path naming the provider route.
  * @returns the policy to report from `providerRetryPolicy`.
  */
+/**
+ * Failure codes retried by DSH's `dsh-llm-retry` for subscription routes.
+ * Includes `STREAM_CLOSED` so mid-stream upstream drops (e.g. Codex WebSocket
+ * `code=1012` service restarts or truncated SSE streams) are cleanly retried
+ * by the host after discarding the incomplete `assistant/attempt` without
+ * duplicating partial output.
+ */
+const SUBSCRIPTION_RETRYABLE_CODES = [
+  'EMPTY_RESPONSE',
+  'RATE_LIMIT',
+  'SERVER',
+  'STREAM_CLOSED',
+  'TIMEOUT',
+  'TRANSPORT',
+] as const
+
 export function subscriptionRetryPolicy(
   defaults: RetryDefaults,
   rateLimit: RateLimitWait,
@@ -374,6 +390,7 @@ export function subscriptionRetryPolicy(
   return resolveRetryPolicy({
     mode: 'normal',
     maxRetries: defaults.maxRetries,
+    retryableCodes: [...SUBSCRIPTION_RETRYABLE_CODES],
     backoff: {
       initialDelayMs: defaults.initialDelayMs,
       maxDelayMs,
